@@ -81,6 +81,13 @@ Follow-up tests:
 - [ ] Retake the README screenshots in Jade Horse (the waveform looks different now).
 - [ ] Card meeting UI (the state file stays idle; use `meeting_state`): only if a user asks.
 
+## Meeting guard (2026-12-24)
+- [ ] Live test with the owner (checklist kept in the lab, `voxtype13/meeting-guard/LIVE-TEST.md`), then the Fable review gate.
+- [ ] Optional add-on if the gate wants it: keep the guard running during a meeting and recheck the
+      port every 0.5 s (closes most of the "port lost mid-meeting" window; costs a live process per meeting).
+- [ ] Re-read Voxtype's meeting code (`src/daemon.rs` start/stop, `meeting_state` writes) on every Voxtype release.
+- [ ] Card: `status --json` has `meetingGuard` (null/active/off/blind); show it only if a user asks.
+
 ## Upstream (Voxtype), drafts for the owner to post
 - [ ] **Chip shows the wrong model.** In remote mode the overlay chip shows the local model key
       ("whisper · base.en"); it should show `remote_model`.
@@ -97,4 +104,22 @@ Follow-up tests:
       no timeout, and the "hook failed" notice comes late and misworded.
 - [ ] **Per-table config salvage** (1.3.0): one bad value resets the whole table, and only a log line
       says so. Ask for a visible notice, and for `config get` to log to stderr, not stdout.
-- [ ] **No pre-meeting hook**, so a guard like ours can't cover meetings.
+- [ ] **`remote_endpoint` over a Unix socket** (or a pinned server certificate). Voxtype's remote
+      client takes `http://`/`https://` only (`src/transcribe/remote.rs:72`, ureq 2 with public CAs),
+      so it can't tell who listens on a loopback port: on a shared machine another account that binds
+      it first gets dictation and meeting audio and chooses the text. An API key doesn't help (it's
+      sent to whoever listens). A Unix socket (permissions decide who can listen) would cover
+      dictation, meetings and the file commands at once, and would retire both of our guards.
+- [ ] **`pre_meeting_command`, awaited, where a non-zero exit refuses the start** (like
+      `pre_recording_command`, but able to say no, and run on every start route: CLI, tray, panel,
+      auto-detect). Today nothing runs before a meeting (`start_meeting` in `src/daemon.rs`), so our
+      meeting guard watches `meeting_state` and has to SIGKILL the daemon.
+- [ ] **`voxtype meeting stop --discard`**: end a meeting without transcribing the buffered tail, and
+      the same on SIGTERM when asked (an option or an env var). Every graceful stop sends the tail now
+      (`meeting stop` writes `finalizing` and transcribes; shutdown calls `stop_meeting`), so SIGKILL
+      is the only safe abort. Pause-then-stop discards in 1.3.2, but only because `transcribe_track`
+      returns early when not active; please make it a documented contract or offer the flag.
+- [ ] **Is audio captured during a pause transcribed after resume?** `meeting pause` sends nothing by
+      itself, but capture keeps buffering (`src/meeting/mod.rs:486`); it looks like the paused part is
+      sent after `meeting resume`. Ask which is intended and document it (users expect a pause to
+      drop what was said).

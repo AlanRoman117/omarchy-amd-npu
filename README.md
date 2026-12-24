@@ -251,7 +251,9 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
 - **Services:** `~/.config/systemd/user/amd-npu.service` (FastFlowLM on `127.0.0.1:6669`),
   `amd-npu-proxy.service` (the API on `127.0.0.1:52625`, running `~/.local/share/amd-npu/proxy.py`) and
   `amd-npu-proxy.socket`, which keeps port 52625 bound for your account through every restart and
-  while the NPU is released (systemd hands it to the proxy).
+  while the NPU is released (systemd hands it to the proxy), plus the meeting guard:
+  `amd-npu-meeting-guard.path` (watches Voxtype's meeting state, no polling) and
+  `amd-npu-meeting-guard.service` (runs `~/.local/share/amd-npu/meeting-guard.py`).
   All are sandboxed: read-only system and home (FastFlowLM can't write its models folder), private
   `/tmp`, no extra privileges or capabilities, and a system-call filter; `systemd-analyze --user
   security amd-npu` rates them 1.8 ("OK"). Settings live in `~/.config/amd-npu/server.env` (which
@@ -315,8 +317,8 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
 - **Voxtype's meeting mode uses the NPU too** (`[meeting] enabled`, `voxtype meeting start`).
   - Each 30 seconds of a meeting is two requests (microphone and the other side), about 7 seconds of
     NPU time.
-  - The dictation guard doesn't run for meetings (Voxtype has no hook for them), so `amd-npu doctor`
-    warns about it; `amd-npu-proxy.socket` still holds the port for your account.
+  - Meetings get their own guard (Voxtype has no pre-meeting hook, so the dictation guard can't run for
+    them): see [Dictation only goes to your own account's port](#good-to-know).
   - Meeting chunks wait behind a model's answer like dictation does, and a wait of more than about 3
     minutes fails a chunk.
   - Push-to-talk during a meeting can start late: wait for the indicator before you speak.
@@ -359,6 +361,19 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
     starts and cancels the recording, before any audio is sent, if it isn't you: for example if another
     account bound the port before you logged in. You get a notification, the card shows **PORT TAKEN**
     and `amd-npu doctor` says what's wrong.
+  - **The meeting guard** does the same for Voxtype's meeting mode. When a meeting starts recording it
+    checks the port's owner (about 50 ms, long before the first audio goes out after 30 seconds), and
+    if it isn't you, it stops Voxtype outright, so the meeting audio it held is never sent, and tells
+    you. Voxtype restarts a few seconds later; `voxtype meeting recover --discard <id>` deletes the
+    empty meeting. A normal stop would send the recording first, so the guard has to kill it.
+  - **What the meeting guard can't cover.** If the port is lost in the middle of a meeting, up to one
+    chunk (30 seconds by default) can go out before anything notices. A meeting that takes longer to
+    start than one chunk (very short chunks plus a slow speaker-detection model) could send its first
+    chunk before the check. File commands (`voxtype meeting import`, `retranscribe`,
+    `recover --finish`, `voxtype transcribe <file>`) have no hook at all. And with Voxtype's
+    `state_file` disabled the guard can't see meetings. `amd-npu doctor` warns about the last two
+    settings (`state_file`, and `meeting.chunk_duration_secs` under 15). Only a Voxtype option to
+    reach the server over a private socket would close these (asked upstream).
 - **Web pages can't use it.** FastFlowLM itself listens on `127.0.0.1:6669`, a port browsers refuse
   to connect to. The proxy on 52625 forwards only the API routes clients need (chat, completions,
   embeddings, transcription, model listing). It refuses requests from web pages (any origin not on
