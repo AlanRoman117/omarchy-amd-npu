@@ -200,7 +200,9 @@ because only NPU dictations are counted.
     `activating/auto-restart` with `MainPID=0`, and `stop` then just cancels the restart (tested with a
     transient unit that logs SIGTERM: nothing received, no restart). `stop` runs only with `MainPID`
     0, since a live daemon would get SIGTERM and send the tail; otherwise it SIGKILLs the cgroup again
-    and gives up. Voxtype then stays stopped (dictation too) until `systemctl --user start voxtype`.
+    and gives up. It's also skipped once 2 s have passed since the kill (gate R1, monotonic clock,
+    `HALT_DEADLINE`): a restart slipping in between the MainPID read and the stop would get that
+    SIGTERM. A skip is logged, stamped `late` and notified ("couldn't be left stopped safely"). Voxtype then stays stopped (dictation too) until `systemctl --user start voxtype`.
   - **Voxtype's "A meeting didn't finish" notice has a Finish button** (`meeting recover --finish`,
     `src/meeting/recover/notify.rs`). After a kill before the first chunk there's nothing to send; with
     `retain_audio = true` and a mid-meeting kill, Finish sends the kept chunk to whoever holds the port,
@@ -217,10 +219,11 @@ because only NPU dictations are counted.
     second request, rarely the first); anything else (empty, garbage,
     >4 KB, not UTF-8, FIFO, unreadable) -> unknown, treated as active. Then the port (same rule as the
     dictation guard, `/proc/net/tcp{,6}` unreadable -> `none`): `own` -> nothing. Then points-here:
-    `yes` for any http(s) endpoint on port 52625, whatever the host (127.0.0.1, localhost, [::1],
-    0.0.0.0, 127.1, a hosts-file name; gate F6: a real remote server on that port is very unlikely and
-    counting it only makes the guard check the port), a superset of the dictation guard's exact-URL
-    rule (tested). `unknown` (treated
+    `yes` for an http(s) endpoint on port 52625 whose host is a loopback (127/8, ::1), unspecified
+    (0.0.0.0, ::) or v4-mapped loopback (::ffff:127.x) literal, or not an IP literal at all
+    (localhost, a hosts-file name, the `127.1` shorthand, which `ipaddress` doesn't parse): a name
+    may resolve to loopback, and the sandboxed guard can't resolve names (gates F6 and R2). Any other
+    IP literal is another machine: `no`. A superset of the dictation guard's exact-URL rule (tested). `unknown` (treated
     as yes) for missing/bad TOML or wrong types, and for a "no" that may not be the running daemon's
     view: config mtime/ctime newer than the daemon's start (the earlier of its `/proc/<pid>/stat`
     start time, taken before it read the config, and the `voxtype/pid` mtime; gate F7), daemon argv with
@@ -262,7 +265,7 @@ because only NPU dictations are counted.
     for an updated unit) and starts the service once (a meeting may already be running); `disable`
     stops them before letting the socket go; `remove` deletes units, backups and the stamp.
     `install_stale` compares the three files. The guard writes `%t/amd-npu-meeting-guard/last` ("<epoch>
-    <stopped|failed|halted> <other|none> <id or -> <notified epoch>"), used for the 60 s notice limit,
+    <stopped|failed|halted|late> <other|none> <id or -> <notified epoch>"), used for the 60 s notice limit,
     the 2-minute repeat rule and by `status` (shown for an hour, red while `halted` and Voxtype is still
     stopped; every field regex-checked before arithmetic). `enable` prints what the guard does (gate C4). `status --json`:
     `meetingGuard` = null (meetings off or Voxtype not pointing here), `active`, `off` or `blind`

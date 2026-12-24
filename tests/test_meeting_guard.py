@@ -291,6 +291,8 @@ class PointsHere(Env, unittest.TestCase):
         'mode = "remote"\nremote_endpoint = "http://127.1:52625"',
         'mode = "remote"\nremote_endpoint = "http://[::ffff:127.0.0.1]:52625"',
         'mode = "remote"\nremote_endpoint = "http://my-hosts-alias:52625/"',
+        'mode = "remote"\nremote_endpoint = "http://[::]:52625"',
+        'mode = "remote"\nremote_endpoint = "http://[::ffff:127.9.9.9]:52625"',
     ]
     NO = [
         'mode = "local"\nremote_endpoint = "http://127.0.0.1:52625"',
@@ -300,6 +302,10 @@ class PointsHere(Env, unittest.TestCase):
         'mode = "remote"\nremote_endpoint = "http://127.0.0.1:5262"',
         'mode = "remote"\nremote_endpoint = "ftp://127.0.0.1:52625"',
         'mode = "remote"\nremote_endpoint = "http://127.0.0.1:99999"',
+        'mode = "remote"\nremote_endpoint = "http://192.168.1.5:52625"',
+        'mode = "remote"\nremote_endpoint = "http://[2001:db8::1]:52625"',
+        'mode = "remote"\nremote_endpoint = "http://[::ffff:10.0.0.1]:52625"',
+        'mode = "remote"\nremote_endpoint = "http://8.8.8.8:52625"',
         'mode = "remote"',
     ]
 
@@ -722,6 +728,21 @@ class Repeat(Env, unittest.TestCase):
         self.assertGreaterEqual(calls.count("systemctl --user kill"), 3)  # it tried the cgroup again first
         self.assertEqual(self.stamp_fields()[1], "stopped")
         self.assertIn("couldn't be stopped; it will restart", self.err.getvalue())
+
+    def test_too_late_to_stop_safely(self):
+        self.guard.HALT_DEADLINE = -1  # as if more than 2 s had passed since the kill
+        self.kill_once()
+        self.kill_once()
+        calls = self.calls()
+        self.assertIn("MainPID", calls)
+        self.assertNotIn("systemctl --user stop", calls)
+        self.assertEqual(self.stamp_fields()[1], "late")
+        self.assertIn("wasn't stopped (a restarted daemon would get SIGTERM", self.err.getvalue())
+        self.assertEqual(calls.count("notify-send"), 2)  # still notified, not rate-limited
+        self.assertIn("couldn't be left stopped safely", calls)
+        self.guard.HALT_DEADLINE = 2.0
+        self.kill_once()  # a late one counts as a previous kill: the next repeat halts
+        self.assertEqual(self.stamp_fields()[1], "halted")
 
     def test_stop_failing_keeps_stopped(self):
         os.environ["FAKE_STOP_RC"] = "1"

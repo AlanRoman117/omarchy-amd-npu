@@ -122,6 +122,9 @@ out=$(status_text)
 check "halted, Voxtype still stopped: red, with how to start it" grep -q "the meeting guard stopped Voxtype (another account held port 52625, and a meeting started again after its restart). Voxtype stays stopped, dictation too: once this is green, run systemctl --user start voxtype" <<<"$out"
 check "halted: says not to press Finish" grep -q "don't press Finish" <<<"$out"
 FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=active" check "halted, Voxtype started again: only the warning" bash -c 'out=$("$1" status 2>&1); grep -q "meeting guard stopped a Voxtype meeting" <<<"$out" && ! grep -q "Voxtype stays stopped" <<<"$out"' _ "$CLI"
+echo "$now late none abc-3 $now" >"$S"
+out=$(status_text)
+check "late: says Voxtype restarted, plus the usual warning" bash -c 'grep -q "couldn.t be left stopped safely, so it restarted" <<<"$1" && grep -q "meeting guard stopped a Voxtype meeting" <<<"$1"' _ "$out"
 echo "$((now - 7200)) stopped other - $now" >"$S"
 check "older than an hour: not shown" bash -c '! grep -q "meeting guard stopped" <<<"$1"' _ "$(status_text)"
 echo "x[\$(touch $T/pwned2)] stopped other - 1" >"$S"

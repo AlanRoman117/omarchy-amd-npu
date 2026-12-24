@@ -19,8 +19,9 @@ stopped until the user starts it again. SIGKILL is the only stop that sends noth
 Fails safe. The port check decides; the other two only say whether there's anything to protect:
   meeting_state  missing or "idle": nothing to do. "recording", "paused", "finalizing": active.
                  Anything else (unreadable, empty, garbage, too long): unknown, treated as active.
-  [whisper]      any http(s) endpoint on port 52625 (127.0.0.1, localhost, [::1], 0.0.0.0, 127.1...): yes. Unreadable or unparseable
-                 config, or a "no" that may not be what the running daemon uses (the file changed
+  [whisper]      http(s) on port 52625 at a loopback or unspecified IP literal (127/8, ::1, 0.0.0.0,
+                 ::, ::ffff:127.x) or at any name (localhost, 127.1, a hosts alias): yes. Another IP
+                 literal: no. Unreadable or unparseable config, or a "no" that may not be what the running daemon uses (the file changed
                  after it started, it runs with -c, its environment may set VOXTYPE_REMOTE_ENDPOINT
                  or XDG_CONFIG_HOME, or that can't be checked): unknown, treated as yes.
   port owner     "own": nothing to do. "other" or "none" (also when /proc/net/tcp can't be read):
@@ -38,6 +39,7 @@ Needs XDG_RUNTIME_DIR (the user manager sets it); without it, it exits rather th
 Stdlib only, no arguments, always exits 0 (the journal has the details).
 """
 
+import ipaddress
 import os
 import re
 import signal
@@ -265,14 +267,25 @@ def daemon_environ(pid):
 
 
 def endpoint_is_ours(endpoint):
-    """Any http(s) endpoint on port 52625, whatever the host spelling (127.0.0.1, localhost, [::1],
-    0.0.0.0, 127.1, a hosts-file name...), with or without a path. A real remote server on that
-    port is very unlikely, and counting it only makes the guard check the port."""
+    """An http(s) endpoint on port 52625 whose host is a loopback (127/8, ::1), unspecified (0.0.0.0,
+    ::) or v4-mapped loopback (::ffff:127.x) literal, or isn't an IP literal at all (localhost, a
+    hosts-file name, the 127.1 shorthand): a name may resolve to loopback, and the sandboxed guard
+    can't resolve names. Any other IP literal is another machine. With or without a path."""
     try:
         u = urlsplit(endpoint.strip())
-        return u.scheme.lower() in ("http", "https") and u.port == PORT
+        if u.scheme.lower() not in ("http", "https") or u.port != PORT:
+            return False
+        host = u.hostname or ""
     except ValueError:
         return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True  # a name (or a shorthand ipaddress doesn't take): may be loopback
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return ip.is_loopback or ip.is_unspecified
 
 
 def daemon_env(pid):
@@ -421,11 +434,16 @@ def kill_exact(pid):
         os.close(fd)
 
 
+KILLED_AT = None  # time.monotonic() when the kill was sent (halt_service's deadline)
+
+
 def stop_daemon(pids):
     """SIGKILL the daemon first (no fork, fastest), then the whole voxtype.service cgroup (the OSD
     children too). Returns ("stopped" | "failed" | "none", restarts): restarts is True when the
     daemon ran as voxtype.service, whose Restart=on-failure brings it back after 5 s."""
+    global KILLED_AT
     restarts = any(in_voxtype_service(p) for p in pids)
+    KILLED_AT = time.monotonic()
     for pid in pids:
         kill_exact(pid)
     import subprocess  # after the kill: nothing may delay or prevent it
@@ -473,7 +491,8 @@ def read_stamp():
 
 def write_stamp(result, d, notified):
     """Read by `amd-npu status`: "<epoch> <result> <owner> <meeting id or -> <notified epoch>",
-    result stopped, failed or halted (Voxtype's service stopped after a repeat)."""
+    result stopped, failed, halted (Voxtype's service stopped after a repeat) or late (a repeat, but
+    too long after the kill to stop the service safely)."""
     tmp = None
     try:
         path = stamp_path()
@@ -506,7 +525,9 @@ def halt_service():
     restart with no process (activating/auto-restart, MainPID 0, tested), so `stop` only cancels
     the restart: it signals nothing and runs nothing. A live main process would get SIGTERM, which
     sends the meeting tail, so with MainPID not 0 it SIGKILLs the cgroup again first and gives up
-    if the process stays. Returns True if Voxtype's service is now stopped."""
+    if the process stays. The stop is also skipped once HALT_DEADLINE seconds have passed since the
+    kill (gate R1): a restart (RestartSec=5) that slipped in between the MainPID read and the stop
+    would get that SIGTERM. Returns "halted", "late" (skipped for time) or "failed"."""
     import subprocess
 
     def systemctl(*args, timeout=5):
@@ -519,18 +540,21 @@ def halt_service():
     for attempt in range(3):
         r = systemctl("show", UNIT, "-p", "MainPID", "--value")
         if r is None or r.returncode != 0 or not r.stdout.strip().isdigit():
-            return False
+            return "failed"
         if r.stdout.strip() == "0":
             break
         if attempt == 2:
-            return False
+            return "failed"
         systemctl("kill", "--signal=SIGKILL", UNIT)
         time.sleep(0.1)
+    if KILLED_AT is None or time.monotonic() - KILLED_AT > HALT_DEADLINE:
+        return "late"
     r = systemctl("stop", UNIT, timeout=10)
-    return r is not None and r.returncode == 0
+    return "halted" if r is not None and r.returncode == 0 else "failed"
 
 
 REPEAT_WINDOW = 120  # seconds: a second kill this soon after the last one stops Voxtype's service
+HALT_DEADLINE = 2.0  # seconds after the kill; well inside RestartSec=5
 
 
 def act(d):
@@ -544,13 +568,18 @@ def act(d):
         log("no Voxtype daemon is running, so nothing is recording (meeting_state was left by a stopped daemon)")
         return
     now = int(time.time())
-    repeat = (result == "stopped" and restarts and prev.get("result") in ("stopped", "halted")
+    repeat = (result == "stopped" and restarts and prev.get("result") in ("stopped", "halted", "late")
               and 0 <= now - int(prev["epoch"]) <= REPEAT_WINDOW)
     if repeat:
-        if halt_service():
+        halt = halt_service()
+        if halt == "halted":
             result = "halted"
             log(f"second kill within {REPEAT_WINDOW} s (a meeting started again after the restart): "
                 f"{UNIT} stopped until it's started by hand")
+        elif halt == "late":
+            result = "late"
+            log(f"second kill within {REPEAT_WINDOW} s, but more than {HALT_DEADLINE:g} s had passed since the kill, "
+                f"so {UNIT} wasn't stopped (a restarted daemon would get SIGTERM and send its tail); it will restart")
         else:
             log(f"second kill within {REPEAT_WINDOW} s, but {UNIT} couldn't be stopped; it will restart")
     last = int(prev.get("notified", 0))
@@ -579,6 +608,10 @@ def act(d):
                f"systemctl --user start voxtype.{finish}")
         return
     restart = " It restarts in a few seconds." if restarts else ""
+    if result == "late":
+        restart = (" This was the second time in 2 minutes, but Voxtype couldn't be left stopped safely, so it "
+                   "restarts in a few seconds and a meeting may start again (the guard stops it again): end the call or turn "
+                   "auto-record off.")
     notify("Meeting recording stopped",
            f"{first} Voxtype was stopped at once (killed, so the audio it still held isn't sent).{restart} {fix}{finish}")
 

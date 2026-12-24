@@ -44,7 +44,8 @@ MEETING_PATH_FILE="$CONFIG_HOME/systemd/user/$MEETING_PATH"
 MEETING_SVC="amd-npu-meeting-guard.service"
 MEETING_SVC_FILE="$CONFIG_HOME/systemd/user/$MEETING_SVC"
 # Written by meeting-guard.py when it acts, in the service's RuntimeDirectory=:
-# "<epoch> <stopped|failed|halted> <other|none> <meeting id or -> <epoch>" (halted: it stopped voxtype.service).
+# "<epoch> <stopped|failed|halted|late> <other|none> <meeting id or -> <epoch>" (halted: it stopped
+# voxtype.service after a repeat; late: a repeat, but too long after the kill to stop it safely).
 MEETING_STAMP_DIR="${XDG_RUNTIME_DIR:-/tmp}/amd-npu-meeting-guard"
 MEETING_STAMP="$MEETING_STAMP_DIR/last"
 LEGACY_UNIT="flm-asr.service"
@@ -717,7 +718,7 @@ meeting_guard_last() {
   local epoch result owner id notified now
   read -r epoch result owner id notified <"$MEETING_STAMP" 2>/dev/null || true
   # The file is ours, but never let its contents reach arithmetic unchecked.
-  [[ $epoch =~ ^[0-9]{1,12}$ && $result =~ ^(stopped|failed|halted)$ && $owner =~ ^(other|none)$ && $id =~ ^([A-Za-z0-9_-]{1,64}|-)$ ]] || return 0
+  [[ $epoch =~ ^[0-9]{1,12}$ && $result =~ ^(stopped|failed|halted|late)$ && $owner =~ ^(other|none)$ && $id =~ ^([A-Za-z0-9_-]{1,64}|-)$ ]] || return 0
   now=$(date +%s)
   (( now - 10#$epoch < 3600 )) || return 0
   echo "$(date -d "@$epoch" +%H:%M) $result $owner $id"
@@ -1271,7 +1272,9 @@ cmd_status() {
       if [[ ${lastf[1]} == failed ]]; then bad "At ${lastf[0]} the meeting guard couldn't stop a Voxtype meeting ($why): journalctl --user -u $MEETING_SVC"; ready=1
       elif [[ ${lastf[1]} == halted ]] && ! systemctl --user is-active --quiet voxtype.service; then
         bad "At ${lastf[0]} the meeting guard stopped Voxtype ($why, and a meeting started again after its restart). Voxtype stays stopped, dictation too: once this is green, run systemctl --user start voxtype. Delete the leftovers with $discard; don't press Finish on Voxtype's notice (it would send any kept audio)"; ready=1
-      else warn "At ${lastf[0]} the meeting guard stopped a Voxtype meeting ($why). Delete the leftover: $discard (not --finish, and don't press Finish on Voxtype's notice until this is green: it sends the kept audio)"; fi
+      else
+        [[ ${lastf[1]} == late ]] && warn "At ${lastf[0]} a Voxtype meeting started again within 2 minutes of the meeting guard's kill, and Voxtype couldn't be left stopped safely, so it restarted: end the call or turn auto-record off"
+        warn "At ${lastf[0]} the meeting guard stopped a Voxtype meeting ($why). Delete the leftover: $discard (not --finish, and don't press Finish on Voxtype's notice until this is green: it sends the kept audio)"; fi
     fi
     voxtype_on_npu && [[ $(voxtype_cfg get eager_processing) == true ]] &&
       note "Voxtype eager_processing is on: about one extra NPU request per 5 s while you talk, and a failed chunk silently drops that part of your text (set it to false)"
