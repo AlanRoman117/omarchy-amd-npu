@@ -4,7 +4,8 @@
 Usage: bench_chat.py [--old PATH] [--seconds N]
 Runs each variant (the given old chat.py, the new one with and without animations) at 7 and
 25 tok/s in parallel, and prints CPU time per 1000 tokens, write() calls per token and bytes per
-token. CPU comes from /proc/<pid>/stat (10 ms ticks), so runs last about 40 s. Standard library only.
+token. CPU is the chat's run time from /proc/<pid>/task/*/schedstat (nanoseconds); each run lasts
+about 40 s. Standard library only.
 """
 
 import argparse

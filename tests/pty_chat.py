@@ -51,8 +51,8 @@ def proc_usage(pid, threads):
     """CPU seconds and write() calls so far.
 
     CPU is the sum of each thread's run time from /proc/<pid>/task/<tid>/schedstat (nanoseconds).
-    The reader thread ends with each answer, so `threads` keeps the last value seen per thread;
-    Session.read refreshes it every 50 ms at most, which loses well under a millisecond.
+    `threads` keeps the last value seen per thread, so a thread that has ended still counts;
+    Session.read refreshes it every 50 ms at most.
     """
     sample_threads(pid, threads)
     syscw = 0
@@ -132,14 +132,16 @@ class Session:
 
 
 def run(prompts, cols=80, rows=24, rate=25.0, tokens=120, env_extra=None, chat=CHAT, resize=None,
-        interrupt=None, model="fake-model:1b", think=False):
-    server, port = start_server(rate, tokens)
+        interrupt=None, model="fake-model:1b", think=False, during=None, url=None):
+    """Type each prompt and wait for its answer; `during(session)` runs after each prompt is sent.
+    With `url`, talk to that server instead of starting the fake one."""
+    server, port = (None, None) if url else start_server(rate, tokens)
     env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/tmp"), "TERM": "xterm-256color",
            "COLORTERM": "truecolor", "LANG": "C.UTF-8"}
     if "XDG_STATE_HOME" in os.environ:
         env["XDG_STATE_HOME"] = os.environ["XDG_STATE_HOME"]
     env.update(env_extra or {})
-    argv = [sys.executable, "-I", chat, f"http://127.0.0.1:{port}", model, "1" if think else "0"]
+    argv = [sys.executable, "-I", chat, url or f"http://127.0.0.1:{port}", model, "1" if think else "0"]
     result = {"port": port, "answers": []}
     try:
         s = Session(argv, cols, rows, env)
@@ -157,7 +159,9 @@ def run(prompts, cols=80, rows=24, rate=25.0, tokens=120, env_extra=None, chat=C
             if interrupt is not None:
                 s.pump(interrupt)
                 s.send(b"\x03")
-            ok = s.wait_for(rb"(tok/s|request failed|\(stopped\))[^\n]*\n[\s\S]*you(?:\x1b\[[0-9;]*m)* \xe2\x80\xba", 300, start)
+            if during is not None:
+                during(s)
+            ok = s.wait_for(PROMPT_RX, 300, start)  # the next prompt: the answer is over
             after = proc_usage(s.pid, s.threads)
             result["answers"].append({"ok": ok, "seconds": time.monotonic() - t0, "bytes": len(s.out) - start,
                                       "cpu": after[0] - before[0], "writes": after[1] - before[1]})
@@ -165,9 +169,10 @@ def run(prompts, cols=80, rows=24, rate=25.0, tokens=120, env_extra=None, chat=C
         result["exit"] = s.finish()
         result["output"] = bytes(s.out)
     finally:
-        server.terminate()
-        server.wait()
-        server.stdout.close()
+        if server:
+            server.terminate()
+            server.wait()
+            server.stdout.close()
     return result
 
 
