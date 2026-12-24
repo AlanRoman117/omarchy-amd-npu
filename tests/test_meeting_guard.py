@@ -20,6 +20,7 @@ import io
 import os
 import random
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -72,7 +73,8 @@ class Env:
         self.set_owner("none")
         self.env_patch = {"XDG_RUNTIME_DIR": self.runtime, "XDG_CONFIG_HOME": self.cfg_home,
                           "PATH": FAKEBIN + ":" + os.environ.get("PATH", "/usr/bin"), "FAKE_LOG": self.log,
-                          "FAKE_SYSTEMCTL_RC": None, "FAKE_SHOW": None, "VOXTYPE_REMOTE_ENDPOINT": None}
+                          "FAKE_SYSTEMCTL_RC": None, "FAKE_SHOW": None, "VOXTYPE_REMOTE_ENDPOINT": None,
+                          "RUNTIME_DIRECTORY": None, "FAKE_MAINPID": None, "FAKE_STOP_RC": None}
         self.old_env = {k: os.environ.get(k) for k in self.env_patch}
         for k, v in self.env_patch.items():
             if v is None:
@@ -87,9 +89,11 @@ class Env:
         os.makedirs(self.vbin)
         os.symlink(os.path.realpath(sys.executable), os.path.join(self.vbin, "voxtype"))
         self.err = io.StringIO()
+        self.stamp = os.path.join(self.runtime, "amd-npu-meeting-guard", "last")
 
     def tearDown(self):
         os.kill = guard_harness.REAL_KILL
+        signal.pidfd_send_signal = guard_harness.REAL_PIDFD_SEND_SIGNAL
         for p in self.stubs:
             if p.poll() is None:
                 os.kill(p.pid, 9)  # our own stub
@@ -282,13 +286,20 @@ class PointsHere(Env, unittest.TestCase):
         'mode = "remote"\nremote_endpoint = "http://127.0.0.1:52625/v1"',
         'mode = "Remote"\nremote_endpoint = "http://127.0.0.1:52625"',
         'backend = "remote"\nremote_endpoint = "http://127.0.0.1:52625"',
+        'mode = "remote"\nremote_endpoint = "http://127.0.0.2:52625"',
+        'mode = "remote"\nremote_endpoint = "http://0.0.0.0:52625"',
+        'mode = "remote"\nremote_endpoint = "http://127.1:52625"',
+        'mode = "remote"\nremote_endpoint = "http://[::ffff:127.0.0.1]:52625"',
+        'mode = "remote"\nremote_endpoint = "http://my-hosts-alias:52625/"',
     ]
     NO = [
         'mode = "local"\nremote_endpoint = "http://127.0.0.1:52625"',
         "",
         'mode = "remote"\nremote_endpoint = "http://127.0.0.1:52626"',
-        'mode = "remote"\nremote_endpoint = "http://127.0.0.2:52625"',
         'mode = "remote"\nremote_endpoint = "https://api.example.com"',
+        'mode = "remote"\nremote_endpoint = "http://127.0.0.1:5262"',
+        'mode = "remote"\nremote_endpoint = "ftp://127.0.0.1:52625"',
+        'mode = "remote"\nremote_endpoint = "http://127.0.0.1:99999"',
         'mode = "remote"',
     ]
 
@@ -453,7 +464,9 @@ class Actions(Env, unittest.TestCase):
         self.assertIn("Meeting recording stopped", calls)
         self.assertIn("voxtype meeting recover --discard 3f2a-11", calls)
         self.assertIn("Nothing holds port 52625", calls)
-        with open(os.path.join(self.runtime, "amd-npu-meeting-guard")) as f:
+        self.assertIn("Don't press Finish", calls)
+        self.assertNotIn("systemctl --user stop", calls)  # a first kill never stops the service
+        with open(self.stamp) as f:
             parts = f.read().split()
         self.assertEqual(len(parts), 5)
         self.assertTrue(parts[0].isdigit() and parts[4].isdigit())
@@ -488,6 +501,7 @@ class Actions(Env, unittest.TestCase):
         self.assertNotIn("kill", self.calls())
 
     def test_rate_limit(self):
+        os.environ["FAKE_SYSTEMCTL_RC"] = "1"  # not run as voxtype.service: no restart, so no repeat stop
         for i in range(3):
             stub = self.start_stub()
             self.write_state(b"recording\nabc")
@@ -496,7 +510,7 @@ class Actions(Env, unittest.TestCase):
         self.assertEqual(self.calls().count("notify-send"), 1)
         self.assertEqual(self.calls().count("systemctl --user kill"), 3)
         # a minute later the next one is shown again
-        path = os.path.join(self.runtime, "amd-npu-meeting-guard")
+        path = self.stamp
         with open(path) as f:
             parts = f.read().split()
         parts[4] = str(int(parts[4]) - 61)
@@ -508,8 +522,67 @@ class Actions(Env, unittest.TestCase):
         stub.wait(timeout=2)
         self.assertEqual(self.calls().count("notify-send"), 2)
 
+    def test_pidfd_kill_rechecks_the_start_time(self):
+        stub = self.start_stub()
+        real = self.guard.proc_starttime(stub.pid)
+        self.guard.SEEN[stub.pid] = real + 1  # as if the PID now belonged to another process
+        self.guard.kill_exact(stub.pid)
+        time.sleep(0.1)
+        self.assertIsNone(stub.poll())
+        self.guard.SEEN[stub.pid] = real
+        self.guard.kill_exact(stub.pid)
+        self.assertEqual(stub.wait(timeout=2), -9)
+
+    def test_pidfd_kill_refuses_a_process_that_is_not_voxtype(self):
+        p = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"])
+        self.stubs.append(p)
+        self.allow(p.pid)  # the interlock would allow it: kill_exact itself must refuse
+        self.guard.SEEN[p.pid] = self.guard.proc_starttime(p.pid)
+        self.guard.kill_exact(p.pid)
+        time.sleep(0.1)
+        self.assertIsNone(p.poll())
+
+    def test_kill_without_pidfd_falls_back_to_checked_os_kill(self):
+        stub = self.start_stub()
+        self.guard.find_daemon()  # records the start time
+        real_open = os.pidfd_open
+
+        def no_pidfd(pid, flags=0):
+            raise OSError(38, "Function not implemented")
+        os.pidfd_open = no_pidfd
+        try:
+            self.guard.kill_exact(stub.pid)
+        finally:
+            os.pidfd_open = real_open
+        self.assertEqual(stub.wait(timeout=2), -9)
+
+    def test_start_time_from_proc(self):
+        t0 = time.time_ns()
+        stub = self.start_stub()
+        t1 = time.time_ns()
+        start = self.guard.proc_start_ns(stub.pid)
+        self.assertLessEqual(start, t1)
+        self.assertGreater(start, t0 - 50_000_000)  # truncated to the 10 ms tick, so it errs early
+        pids, start_ns = self.guard.find_daemon()
+        self.assertLessEqual(start_ns, os.stat(os.path.join(self.vdir, "pid")).st_mtime_ns)
+        self.assertLessEqual(start_ns, start + 1_000_000)  # the boot offset is read anew each call
+
+    def test_no_runtime_dir_does_nothing(self):
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        os.environ.pop("XDG_RUNTIME_DIR")
+        try:
+            self.assertEqual(self.run_main(), 0)
+        finally:
+            os.environ["XDG_RUNTIME_DIR"] = self.runtime
+        time.sleep(0.1)
+        self.assertIsNone(stub.poll())
+        self.assertEqual(self.calls(), "")
+        self.assertIn("XDG_RUNTIME_DIR isn't set", self.err.getvalue())
+
     def test_garbage_stamp_still_notifies(self):
-        with open(os.path.join(self.runtime, "amd-npu-meeting-guard"), "w") as f:
+        os.makedirs(os.path.dirname(self.stamp), exist_ok=True)
+        with open(self.stamp, "w") as f:
             f.write("x[$(id)] stopped none - 9999999999\n")
         stub = self.start_stub()
         self.write_state(b"recording\nabc")
@@ -534,7 +607,7 @@ class Actions(Env, unittest.TestCase):
         os.environ["FAKE_SYSTEMCTL_RC"] = "1"  # voxtype.service isn't running either
         self.run_main()
         self.assertNotIn("notify-send", self.calls())
-        self.assertFalse(os.path.exists(os.path.join(self.runtime, "amd-npu-meeting-guard")))
+        self.assertFalse(os.path.exists(self.stamp))
         self.assertIn("left by a stopped daemon", self.err.getvalue())
 
     def test_stale_finalizing_with_systemd_unit_active(self):
@@ -590,6 +663,94 @@ class Actions(Env, unittest.TestCase):
         self.assertEqual(self.calls(), "")
 
 
+class Repeat(Env, unittest.TestCase):
+    """C1: a second kill within 2 minutes stops voxtype.service (auto-record restarting a meeting)."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_config(OURS)
+
+    def kill_once(self, state=b"recording\nabc"):
+        stub = self.start_stub()
+        self.write_state(state)
+        self.run_main()
+        stub.wait(timeout=2)
+
+    def stamp_fields(self):
+        with open(self.stamp) as f:
+            return f.read().split()
+
+    def test_second_kill_stops_the_service(self):
+        self.kill_once()
+        self.assertNotIn("systemctl --user stop", self.calls())
+        self.assertEqual(self.stamp_fields()[1], "stopped")
+        self.kill_once()
+        calls = self.calls()
+        self.assertIn("systemctl --user show amd-npu-meeting-guard-test-nonexistent.service -p MainPID --value", calls)
+        self.assertIn("systemctl --user stop amd-npu-meeting-guard-test-nonexistent.service", calls)
+        # stop only after the kill: the last kill line comes before the stop
+        self.assertLess(calls.rindex("systemctl --user kill"), calls.index("systemctl --user stop"))
+        self.assertEqual(self.stamp_fields()[1], "halted")
+        self.assertIn("notify-send -u critical -a AMD NPU Voxtype stopped", calls)  # not rate-limited
+        self.assertIn("systemctl --user start voxtype", calls)
+        self.assertIn("Don't press Finish", calls)
+        self.assertEqual(calls.count("notify-send"), 2)
+
+    def test_a_kill_after_a_halt_halts_again(self):
+        self.kill_once()
+        self.kill_once()
+        self.kill_once()  # the user started Voxtype again too soon
+        self.assertEqual(self.calls().count("systemctl --user stop"), 2)
+        self.assertEqual(self.stamp_fields()[1], "halted")
+
+    def test_not_within_two_minutes(self):
+        self.kill_once()
+        f = self.stamp_fields()
+        f[0] = str(int(f[0]) - 121)
+        with open(self.stamp, "w") as fh:
+            fh.write(" ".join(f) + "\n")
+        self.kill_once()
+        self.assertNotIn("systemctl --user stop", self.calls())
+        self.assertEqual(self.stamp_fields()[1], "stopped")
+
+    def test_never_stops_a_running_main_process(self):
+        os.environ["FAKE_MAINPID"] = "4242"  # systemd says a daemon is running: stop would SIGTERM it
+        self.kill_once()
+        self.kill_once()
+        calls = self.calls()
+        self.assertNotIn("systemctl --user stop", calls)
+        self.assertGreaterEqual(calls.count("systemctl --user kill"), 3)  # it tried the cgroup again first
+        self.assertEqual(self.stamp_fields()[1], "stopped")
+        self.assertIn("couldn't be stopped; it will restart", self.err.getvalue())
+
+    def test_stop_failing_keeps_stopped(self):
+        os.environ["FAKE_STOP_RC"] = "1"
+        self.kill_once()
+        self.kill_once()
+        self.assertEqual(self.stamp_fields()[1], "stopped")
+
+    def test_not_a_service_never_stops(self):
+        os.environ["FAKE_SYSTEMCTL_RC"] = "1"  # voxtype.service not active; the stub isn't in it
+        self.kill_once()
+        self.kill_once()
+        self.assertNotIn("systemctl --user stop", self.calls())
+
+    def test_a_failed_kill_does_not_count(self):
+        stub = self.start_stub(allow=False)
+        real_find = self.guard.find_daemon
+        self.guard.find_daemon = lambda: ([stub.pid], None)
+        self.write_state(b"recording\nabc")
+        self.run_main()  # the interlock refuses the signal: "failed"
+        self.assertEqual(self.stamp_fields()[1], "failed")
+        os.kill = guard_harness.REAL_KILL
+        os.kill(stub.pid, 9)
+        stub.wait()
+        guard_harness.interlock(self.guard, self.allowed, (self.tcp, self.tcp6))
+        self.guard.find_daemon = real_find
+        self.kill_once()  # a real kill after a failed one is a first kill
+        self.assertNotIn("systemctl --user stop", self.calls())
+
+
 def percentile(values, p):
     values = sorted(values)
     return values[min(len(values) - 1, int(round(p / 100 * (len(values) - 1))))]
@@ -629,8 +790,9 @@ class Timing(Env, unittest.TestCase):
         self.assertLess(max(decide), 300)
 
 
-def service_properties(runtime_root):
-    """The [Service] sandbox lines of the real unit, as systemd-run -p arguments."""
+def service_properties(runtime_root, runtime_directory=None):
+    """The [Service] sandbox lines of the real unit, as systemd-run -p arguments (RuntimeDirectory=
+    renamed to runtime_directory, so a test never writes the real stamp)."""
     props = []
     with open(os.path.join(ROOT, "systemd", "amd-npu-meeting-guard.service")) as f:
         section = ""
@@ -640,6 +802,8 @@ def service_properties(runtime_root):
                 section = line
             elif section == "[Service]" and "=" in line and not line.startswith("#"):
                 key = line.split("=", 1)[0]
+                if key == "RuntimeDirectory" and runtime_directory:
+                    line = f"RuntimeDirectory={runtime_directory}"
                 if key not in ("Type", "ExecStart"):
                     props += ["-p", line.replace("%t", runtime_root).replace("%h", os.path.expanduser("~"))]
     return props
@@ -675,7 +839,12 @@ class SystemdPath(unittest.TestCase):
         cmd = ["systemd-run", "--user", "--quiet", f"--unit={cls.unit}",
                f"--path-property=PathChanged={cls.runtime}/voxtype/meeting_state",
                "-p", "StartLimitIntervalSec=0", "--service-type=oneshot"]
-        cmd += service_properties(real_rt)
+        cls.rtdir = f"amd-npu-mg-test-{os.getpid()}"
+        cls.stamp = os.path.join(real_rt, cls.rtdir, "last")
+        cmd += service_properties(real_rt, cls.rtdir)
+        # Test scaffolding only (the times and calls logs): the real unit can write nothing but its
+        # RuntimeDirectory=, which this also confirms (without it these writes fail with EROFS).
+        cmd += ["-p", f"ReadWritePaths={cls.d}"]
         for k, v in env.items():
             cmd += ["-p", f"Environment={k}={v}"]
         cmd += ["/usr/bin/python3", "-I", os.path.join(HERE, "guard_harness.py")]
@@ -689,6 +858,7 @@ class SystemdPath(unittest.TestCase):
         subprocess.run(["systemctl", "--user", "reset-failed", f"{cls.unit}.path", f"{cls.unit}.service"],
                        stderr=subprocess.DEVNULL)
         shutil.rmtree(cls.d, ignore_errors=True)
+        shutil.rmtree(os.path.join(os.environ["XDG_RUNTIME_DIR"], cls.rtdir), ignore_errors=True)
 
     @classmethod
     def set_owner(cls, owner):
@@ -735,7 +905,9 @@ class SystemdPath(unittest.TestCase):
             t_dead = time.monotonic_ns()
             self.wait_idle()
             with open(self.times) as f:
-                t_decide = int(f.read().split()[1])
+                times = f.read()
+            self.assertIn("pidfd", times)  # pidfd_open and pidfd_send_signal pass SystemCallFilter=
+            t_decide = int(times.split()[1])
             decide.append((t_decide - t_write) / 1e6)
             dead.append((t_dead - t_write) / 1e6)
             time.sleep(0.1)
@@ -756,7 +928,7 @@ class SystemdPath(unittest.TestCase):
         self.assertEqual(self.path_state(), "active")
         self.set_owner("other")
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(os.path.join(self.runtime, "amd-npu-meeting-guard"))  # test 1's notice rate-limits
+            os.unlink(self.stamp)  # test 1's notice rate-limits
         self.write(p, "recording\\nb")
         p.wait(timeout=3)
         self.wait_idle()

@@ -24,5 +24,7 @@ check "oneshot running python3 -I" grep -qx 'ExecStart=/usr/bin/python3 -I %h/.l
 check "no PrivateNetwork (would hide /proc/net/tcp's listeners)" bash -c '! grep -q "^PrivateNetwork" "$1"' _ "$S"
 check "no ProcSubset=pid (would hide /proc/net)" bash -c '! grep -q "^ProcSubset" "$1"' _ "$S"
 check "AF_UNIX only" grep -qx 'RestrictAddressFamilies=AF_UNIX' "$S"
+check "writes only its own RuntimeDirectory, kept between runs" bash -c 'grep -qx "RuntimeDirectory=amd-npu-meeting-guard" "$1" && grep -qx "RuntimeDirectoryPreserve=yes" "$1" && ! grep -q "^ReadWritePaths" "$1"' _ "$S"
+check "pidfd_open and pidfd_send_signal are in @system-service" bash -c 'f=$(systemd-analyze syscall-filter @system-service @process 2>/dev/null); grep -qw pidfd_open <<<"$f" && grep -qw pidfd_send_signal <<<"$f"'
 echo "$pass passed, $fail failed"
 ((fail == 0))

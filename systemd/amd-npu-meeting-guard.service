@@ -11,11 +11,14 @@ Type=oneshot
 ExecStart=/usr/bin/python3 -I %h/.local/share/amd-npu/meeting-guard.py
 TimeoutStartSec=15
 # It reads Voxtype's config and runtime files, /proc/net/tcp and this account's /proc entries,
-# kills Voxtype (os.kill, then `systemctl --user kill`) and sends a notification. It writes one
-# file, %t/amd-npu-meeting-guard. No network: it only needs AF_UNIX (systemd and D-Bus).
+# kills Voxtype (a pidfd, then `systemctl --user kill`; after a repeat `systemctl --user stop`) and
+# sends a notification. Its only writable place is its own %t/amd-npu-meeting-guard/ (the stamp
+# file "last"), kept between runs. No network: it only needs AF_UNIX (systemd and D-Bus).
 # Not PrivateNetwork= (a private namespace would show an empty /proc/net/tcp) and not
 # ProcSubset=pid (that hides /proc/net).
-ReadWritePaths=%t
+RuntimeDirectory=amd-npu-meeting-guard
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 NoNewPrivileges=yes
 PrivateUsers=yes
 ProtectSystem=strict
