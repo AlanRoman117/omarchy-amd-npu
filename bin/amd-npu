@@ -558,10 +558,10 @@ guard_effective_set() {
 }
 guard_effective() { guard_effective_set; echo "$GUARD_EFF"; }
 guard_dropped() { guard_effective_set; [[ $GUARD_EFF == no ]]; }
-GUARD_DROPPED_TEXT="Voxtype ignores its whole [output] section (one value doesn't fit its schema), so the dictation guard isn't running. Find it with: voxtype config get output.pre_recording_command --json, and journalctl --user -u voxtype"
+GUARD_DROPPED_TEXT="Voxtype ignores its whole [output] section (one value doesn't fit its schema), so the dictation guard is off, or will be at Voxtype's next restart. Find it with: voxtype config get output.pre_recording_command --json, and journalctl --user -u voxtype"
 # enable: asks Voxtype afresh (GUARD_EFF reset) and stops with a red line, before any green one.
 # enable's green lines that claim the NPU wait here until the guard check has passed (nothing green
-# may come before the red "guard isn't running" line).
+# may come before the red "guard is off" line).
 VOX_LATER=()
 ok_later() { VOX_LATER+=("$1"); }
 flush_later() { local m; for m in "${VOX_LATER[@]}"; do ok "$m"; done; VOX_LATER=(); }
@@ -1084,8 +1084,11 @@ cmd_status_json() {
       embed: $embed, downloaded: $models}'
 }
 
+# The newest match, however much Voxtype has logged since (each restart logs many lines, so a
+# fixed tail loses it). --since bounds the search when there's none: status --json runs every 5 s.
 last_latency() {
-  journalctl --user -u voxtype.service --no-pager -n 200 2>/dev/null | grep -oP 'Remote transcription completed in \K[0-9.]+s' | tail -1 || true
+  journalctl --user -u voxtype.service --no-pager --since=-30d --grep 'Remote transcription completed in [0-9.]+s' -n 1 -o cat 2>/dev/null |
+    grep -oP 'Remote transcription completed in \K[0-9.]+s' | tail -1 || true
 }
 
 # From the driver's sysfs attribute, which needs no device open. Older drivers without it: xrt-smi,
@@ -1123,7 +1126,7 @@ cmd_status() {
   step "AMD NPU status"
   if [[ $(port_owner "$PORT") == other ]]; then
     if guard_installed && ! guard_dropped; then bad "Port $PORT is held by another account: the dictation guard cancels every recording until it's gone"
-    elif guard_installed; then bad "Port $PORT is held by another account and the dictation guard isn't running (Voxtype ignores it): don't dictate, it would get your audio and choose the typed text"
+    elif guard_installed; then bad "Port $PORT is held by another account and Voxtype ignores the dictation guard (now, or from its next restart): don't dictate, it would get your audio and choose the typed text"
     else bad "Port $PORT is held by another account: don't dictate (it would get your audio and choose the typed text)"; fi
     ready=1
   fi
@@ -1133,21 +1136,32 @@ cmd_status() {
     wedged*) bad "The NPU driver is stuck: ${health#wedged }. Reboot (save your work first; shutdown may hang)"; ready=1 ;;
     shared*) bad "Another program has the NPU open: $(holders_text "${health#shared }") (this can crash the driver)"; ready=1 ;;
   esac
-  [[ -f $RELEASED ]] && note "The NPU is released (amd-npu resume brings it back)"
-  if systemctl --user is-active --quiet "$UNIT"; then ok "$UNIT active"; else bad "$UNIT not running"; ready=1; fi
-  if systemctl --user is-active --quiet "$PROXY_UNIT"; then ok "$PROXY_UNIT active (web pages refused)"; else bad "$PROXY_UNIT not running"; ready=1; fi
+  # Released: the server is stopped on purpose, and so is the proxy until a request on the socket
+  # starts it again, so neither counts as broken. The socket still has to hold the port.
+  local released=0
+  if [[ -f $RELEASED ]]; then released=1; ready=1; note "The NPU is released (amd-npu resume brings Whisper back)"; fi
+  if systemctl --user is-active --quiet "$UNIT"; then ok "$UNIT active"; elif ((!released)); then bad "$UNIT not running"; ready=1; fi
+  if systemctl --user is-active --quiet "$PROXY_UNIT"; then ok "$PROXY_UNIT active (web pages refused)"; elif ((!released)); then bad "$PROXY_UNIT not running"; ready=1; fi
   if systemctl --user is-active --quiet "$PROXY_SOCKET"; then ok "Port $PORT held for this account ($PROXY_SOCKET)"
   else bad "$PROXY_SOCKET isn't holding port $PORT: run 'amd-npu enable'"; ready=1; fi
+  if ((released)); then
+    # 'release' always disables the unit, so marker + enabled is a 'resume' that didn't finish.
+    if systemctl --user is-enabled --quiet "$UNIT"; then bad "The NPU is marked released but $UNIT is enabled (a resume didn't finish): run 'amd-npu resume'"; fi
+    if systemctl --user is-failed --quiet "$PROXY_UNIT"; then bad "$PROXY_UNIT has failed: see journalctl --user -u $PROXY_UNIT"; fi
+  fi
+  # Asked once, and only after the checks above: the request itself starts a socket-activated proxy.
+  local up=0; server_up && up=1
   if guard_dropped; then bad "$GUARD_DROPPED_TEXT"; ready=1
   elif guard_installed; then ok "Dictation guard in Voxtype's pre_recording_command"
   elif voxtype_points_here; then bad "No dictation guard in Voxtype: run 'amd-npu enable'"; ready=1; fi
-  if server_up; then ok "Server answering on $URL"; else bad "Server not answering on $URL"; ready=1; fi
+  if ((up)); then ok "Server answering on $URL"; elif ((!released)); then bad "Server not answering on $URL"; ready=1; fi
   if [[ -d $WHISPER_DIR ]]; then ok "Whisper model $WHISPER present"; else bad "Whisper model $WHISPER not downloaded"; ready=1; fi
   local fw; fw=$(npu_firmware)
   [[ -n $fw ]] && ok "NPU firmware $fw"
   case $(voxtype_backend) in
     remote) if voxtype_points_here; then
-        if voxtype_on_npu; then ok "Voxtype dictates on the NPU"
+        if ((released && !up)) && voxtype_on_npu; then bad "Voxtype still sends dictation to the released NPU, so it fails: run 'amd-npu resume'"
+        elif voxtype_on_npu; then ok "Voxtype dictates on the NPU"
         else note "$(not_on_npu_note)"; ready=1; fi
       else note "Voxtype uses another remote server ($(voxtype_cfg get remote_endpoint))"; ready=1; fi ;;
     -) note "Voxtype not set up" ;;
@@ -1164,7 +1178,7 @@ cmd_status() {
 
   step "Local model"
   local llm=""
-  server_up && llm=$(loaded_llm)
+  ((up)) && llm=$(loaded_llm)
   if [[ -n $llm ]]; then
     local info; info=$(model_info "$llm")
     ok "$llm loaded ($(jq -r '"\(.params) \(.quant), ~\(.footprint) GB"' <<<"$info"))"
@@ -1241,6 +1255,9 @@ cmd_doctor() {
   [[ -n ${origins// /} ]] && note "Allowed browser origins: $origins"
 
   step "Live request"
+  # Released and down: nothing to ping, but dictation is broken if Voxtype still sends it here.
+  # A marker left behind with the server up gets the real ping.
+  if [[ -f $RELEASED ]] && ! server_up; then note "Whisper is off while the NPU is released"; voxtype_on_npu && fail=1; return $fail; fi
   if [[ $(mode) == exclusive ]]; then note "Whisper is off while an LLM has the NPU alone"; return $fail; fi
   local result; result=$(cmd_ping || true)
   if [[ $result == ok* ]]; then ok "Transcription endpoint OK (1 s of silence in ${result#ok }s)"; else bad "Transcription request failed (HTTP ${result#fail })"; return 1; fi

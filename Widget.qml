@@ -128,6 +128,11 @@ Panel {
   readonly property string cli: decodeURIComponent(Qt.resolvedUrl("bin/amd-npu").toString().replace("file://", ""))
   readonly property var llm: info.llm || null
   readonly property var downloaded: info.downloaded || []
+  // Loading needs the NPU server up. A load or unload restarts it, so the controls (and their
+  // "Loading..." label) stay while one of those runs.
+  readonly property bool loadShown: status === "ready" || busy === "load" || busy === "unload"
+  // A dictation test needs the server too; kept while one is running.
+  readonly property bool testShown: status === "ready" || testingNpu
   readonly property bool exclusive: info.mode === "exclusive"
   // Voxtype sends its audio to our NPU server. A stale CLI doesn't send info.onNpu; it only says
   // "remote", which then stands in for it.
@@ -793,13 +798,15 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.recording ? root.mmss(root.recRemaining) : "\udb81\ude1a"
-    slotSize: root.recording && !vertical ? Style.bar.iconSlot * 2.2 : Style.bar.iconSlot
-    fontSize: root.recording ? Style.font.caption : Style.bar.iconFont
+    text: "\udb81\ude1a"
+    // The shell scales `text` to icon size, so the countdown is a label (it widens
+    // the slot itself). A vertical bar has no room for it: icon only, still red.
+    labelText: root.recording && !vertical ? root.mmss(root.recRemaining) : ""
+    fontSize: root.recording ? Style.font.body : Style.bar.iconFont
     active: root.recWarn
     dimmed: root.status !== "ready" && !root.recording
     tooltipText: root.opened || root.recording ? "" : (root.status === "ready"
-      ? (root.info.guardIgnored === true ? "AMD NPU: guard not active"
+      ? (root.info.guardIgnored === true ? "AMD NPU: guard off"
       : (!root.backendNpu && !root.exclusive && !root.released ? "AMD NPU: dictation not on the NPU"
       : (root.llm ? "AMD NPU: dictation + " + root.llm.name : "AMD NPU: dictation ready")))
       : (root.stuck ? "AMD NPU: driver stuck, reboot needed" : (root.released ? "AMD NPU: released"
@@ -1033,12 +1040,12 @@ Panel {
             width: parent.width
           }
 
-          // Voxtype ignores its [output] section, so the dictation guard never runs. enable can't
-          // fix that, so it is a warning here and not a setup state.
+          // Voxtype ignores its [output] section, so the dictation guard is off, or will be at Voxtype's
+          // next restart. enable can't fix that, so it is a warning here and not a setup state.
           Text {
             visible: !root.setupMode && root.info.guardIgnored === true
             textFormat: Text.PlainText
-            text: "Guard not active: Voxtype ignores its [output] section (run amd-npu doctor)"
+            text: "Guard off: Voxtype ignores its [output] section (run amd-npu doctor)"
             color: Commons.Color.urgent
             font.family: root.bar.fontFamily
             font.pixelSize: Style.font.bodySmall
@@ -1140,9 +1147,9 @@ Panel {
               }
             }
 
-            // Released: nothing runs on the NPU
+            // Server stopped, disabled or released: nothing to load onto (as Embeddings does)
             Text {
-              visible: root.released
+              visible: !root.llm && !root.loadShown
               textFormat: Text.PlainText
               text: "Turn the NPU on to load a model."
               color: root.bar.foreground
@@ -1155,7 +1162,7 @@ Panel {
 
             // Not loaded, nothing downloaded
             Text {
-              visible: !root.llm && !root.released && root.downloaded.length === 0
+              visible: !root.llm && root.loadShown && root.downloaded.length === 0
               textFormat: Text.PlainText
               text: "No models downloaded yet. In a terminal: amd-npu models, then amd-npu pull qwen3.5:4b"
               color: root.bar.foreground
@@ -1168,7 +1175,7 @@ Panel {
 
             // Not loaded: pick a downloaded model, a mode, then load
             Column {
-              visible: !root.llm && !root.released && root.downloaded.length > 0
+              visible: !root.llm && root.loadShown && root.downloaded.length > 0
               width: parent.width
               spacing: Style.space(6)
 
@@ -1499,7 +1506,7 @@ Panel {
                 width: actionRow.cellWidth
                 iconText: "\uf130"
                 text: root.testingNpu ? "Testing..." : "Test dictation"
-                visible: !root.released
+                visible: root.testShown
                 fontSize: Style.font.bodySmall
                 foreground: root.bar.foreground
                 fontFamily: root.bar.fontFamily
@@ -1508,7 +1515,7 @@ Panel {
               }
 
               Button {
-                width: root.released ? actionRow.width : actionRow.cellWidth
+                width: root.testShown ? actionRow.cellWidth : actionRow.width
                 iconText: "\uf120"
                 text: "Full status"
                 fontSize: Style.font.bodySmall
@@ -1520,7 +1527,7 @@ Panel {
             }
 
             Text {
-              visible: root.npuTest !== ""
+              visible: root.npuTest !== "" && root.testShown
               textFormat: Text.PlainText
               text: root.npuTest
               color: root.npuTest.indexOf("OK") >= 0 ? root.bar.foreground : Commons.Color.urgent

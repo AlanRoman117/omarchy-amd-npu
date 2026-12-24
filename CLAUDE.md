@@ -123,9 +123,9 @@ clone once installed with `omarchy plugin add`). Edits here don't reach it until
 
 ## README screenshots (`docs/screenshots/`)
 
-**Theme for new shots: Jade Horse** (it replaced Osaka Jade in Omarchy, 2026-11-21), for the card and for Voxtype's waveform, which follows the theme. The shots below are still Osaka Jade until they're retaken.
+**Theme for new shots: Jade Horse** (it replaced Osaka Jade in Omarchy, 2026-11-21), for the card and for Voxtype's waveform, which follows the theme. The card states and `preview.png` are Jade Horse, retaken 2026-12-24 on the 1920x1080 external monitor at scale 1 (embeddings on for the four state shots, off in `preview.png`; share: gemma4-it:12b with `--ctx 131072`; NPU only: the same model at its default). `card-models.png` and `desktop-models.png` are still Osaka Jade: they show seven downloaded models, and only one was downloaded at the retake.
 
-`preview.png` at the repo root (README top and the marketplace's card image) is a real shot in Osaka Jade (1920x1080 from the external monitor for 0.12.0, 2560x1600 from the laptop for 0.11.4; either works, the marketplace resizes it): card open, countdown with live waveform, bar chip timer. Retake it on an empty workspace (`hyprctl dispatch 'hl.dsp.focus({ workspace = "9" })'`), open the card, `voxtype record start`, someone talking, capture within ~3 s (before the silence warning), `record cancel`, switch back. If you prompt the talker with a notification, dismiss it before capturing (`omarchy notification dismiss "<summary>"`) or it covers the card's header; strip metadata with `magick -strip -define png:exclude-chunks=date,time`.
+`preview.png` at the repo root (README top and the marketplace's card image) is a real shot (1920x1080 from the external monitor for 0.12.0, 2560x1600 from the laptop for 0.11.4; either works, the marketplace resizes it): card open, countdown with live waveform, bar chip timer. Retake it on an empty workspace (`hyprctl dispatch 'hl.dsp.focus({ workspace = "9" })'`), open the card, `voxtype record start`, someone talking, capture within ~3 s (before the silence warning), `record cancel`, switch back. If you prompt the talker with a notification, dismiss it before capturing (`omarchy notification dismiss "<summary>"`) or it covers the card's header; strip metadata with `magick -strip -define png:exclude-chunks=date,time`.
 
 Card states: `card-whisper.png`, `card-share.png`, `card-exclusive.png`, `card-released.png` (qwen3.5:0.8b)
 and `card-setup.png` (the forced `install` state), retaken 2026-10-16 in Osaka Jade on the Z13 screen
@@ -163,6 +163,10 @@ because only NPU dictations are counted.
 - **Third-party widgets get a restricted bar API** (`PluginBarApi`: `run`, tooltips, popouts,
   `moduleWidgets`), with **no `shellQuote`**. Quote shell arguments locally (`quote()` in
   `Widget.qml`). Check `journalctl --user | grep omarchy-shell` for `TypeError` after any widget change.
+- **Bar text goes in `labelText` (Omarchy 4.6+).** `BarIconButton` fits whatever is in `text` to
+  the icon size, so a `text: "4:58"` countdown rendered at about 5 px. The chip keeps its icon in
+  `text` and puts the countdown in `labelText` (the built-in battery widget does the same), empty on
+  vertical bars, which can't fit a label.
 - **Keep `Widget.qml` ASCII.** Some editors and tools turn `\uXXXX` escapes into literal glyphs;
   convert them back before committing (`grep -P '[^\x00-\x7F]' Widget.qml` must find nothing). The
   chip icon is `\udb81\ude1a` (U+F061A, nf-md-chip); the buttons use BMP Font Awesome glyphs.
@@ -282,7 +286,7 @@ because only NPU dictations are counted.
   OSD spot (`Style.space(67)` from the bottom). Only the bar instance on `Hyprland.focusedMonitor`
   shows it. 0.15.0: `height_px` is only the GTK4 overlay's; with Voxtype's Quickshell overlay (default
   since 1.2.2) the card is 72 px, picked by reading `$XDG_RUNTIME_DIR/voxtype/osd_frontend`
-  (`Widget.qml:663`, `voxHeight` at :768). `top-center` with `top_margin` > 0.5 is mirrored like
+  (`Widget.qml:673`, `voxHeight` at :777). `top-center` with `top_margin` > 0.5 is mirrored like
   Voxtype does: `y = H * (1 - f) - height`.
 - **Microphone (`Widget.qml`, 0.7.0):** Voxtype's `[audio] device = "default"` (also `pipewire`,
   `pulse`) follows the system default input at record time, so the card shows
@@ -377,6 +381,16 @@ because only NPU dictations are counted.
     about 2.6 GB of RAM back with `qwen3.5:0.8b` loaded; resume takes 1.6 s, and the Voxtype config is
     byte-identical afterwards.
   - `TimeoutStopSec=15` on `amd-npu.service`, 5 on the proxy.
+  - **Released is not broken:** `status` prints no red lines for the stopped server or proxy and
+    `doctor` skips the live request (the socket still has to hold the port; `status` still exits 1).
+    A request on the socket starts the proxy, so it can show either way (which is why `cmd_status` calls
+    `server_up` once, after its `is-active` checks). `doctor` still fails when released and Voxtype
+    points at the NPU, since dictation is broken. A stale marker is checked for: with the server up,
+    status and doctor judge Voxtype and ping as usual; an enabled unit (`release` always disables it,
+    so a `resume` didn't finish) or a failed proxy is red. The card offers model loading and Test
+    dictation only while the server is up (`loadShown`, `testShown`), like the Embeddings switch.
+  - **Last dictation** is `journalctl --grep ... -n 1 --since=-30d` (`last_latency`): a fixed `-n 200`
+    tail lost it after a few Voxtype restarts. ~5 ms CPU, match or not (measured on ~800 entries).
   - `hide-npu` = `bwrap --dev-bind / / --tmpfs /dev/accel --tmpfs /sys/class/accel --die-with-parent`
     (`/dev/dri` and `/dev/kfd` stay).
   - **Test rule: never open `/dev/accel/accel0` from a second process to "test" any of this.** Fake the
