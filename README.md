@@ -75,12 +75,18 @@ Then click the dimmed chip in the bar. The card walks you through setup:
 > **What it changes in Voxtype's config** (`~/.config/voxtype/config.toml`, only after you agree):
 > - `[whisper]`: `mode = "remote"`, `remote_endpoint = "http://127.0.0.1:52625"`, `remote_model`, and
 >   `remote_timeout_secs = 180` if yours is lower. Dictation audio goes to the NPU instead of the CPU model.
+> - The top-level `engine`, only if another engine (Parakeet, Moonshine, ...) is selected: it becomes
+>   `whisper` so the NPU is used. The previous engine is saved and put back by `disable`.
 > - `[output]`: `pre_recording_command`, the **dictation guard**. As each recording starts it checks that
 >   port 52625 belongs to your account, and if it doesn't (another account on the machine took it), it
 >   cancels the recording before any audio is sent and tells you why. A `pre_recording_command` you
 >   already have keeps running after it.
 >
-> `amd-npu disable` or `remove` puts all of it back. See [What it changes on your system](#what-it-changes-on-your-system).
+> It also installs the **meeting guard**, which changes nothing in Voxtype's config: a user unit that
+> kills Voxtype if a Voxtype meeting starts while port 52625 isn't your account's (see
+> [Good to know](#good-to-know)).
+>
+> `amd-npu disable` or `remove` puts all of it back and removes both guards. See [What it changes on your system](#what-it-changes-on-your-system).
 
 On a machine without an XDNA2 NPU the chip stays hidden. Prefer the terminal? The same steps are
 `amd-npu install`, a reboot, then `amd-npu enable`, run from
@@ -98,7 +104,8 @@ start yourself.
 To update: `omarchy plugin update alanroman117.amd-npu`, then run `amd-npu enable` again so the
 service files and the API proxy are refreshed (a changed unit's previous version is kept as one
 backup). The card shows **Apply plugin update** when that's needed. Updating to 0.12 from an earlier
-version also asks to add the dictation guard to Voxtype (above).
+version also asks to add the dictation guard to Voxtype (above). Updating from 0.14 or earlier
+installs the meeting guard; `enable` explains it.
 
 ## Local models
 
@@ -232,7 +239,7 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
 | `amd-npu check` | Is this machine supported, and what's installed? |
 | `amd-npu setup-state` | One word for the bar card: `unsupported`, `driver`, `install`, `reboot`, `enable` or `installed` |
 | `amd-npu install` | Installs `xrt`, `xrt-plugin-amdxdna` and `fastflowlm`, and lifts the memlock limit for your account only (sudo; reboot after) |
-| `amd-npu enable [--yes]` | Downloads Whisper (620 MB, asks first), starts `amd-npu.service`, and, after showing the change and asking, points Voxtype at it. Your previous Voxtype values are saved. Also applies a plugin update's new proxy and service files. Safe to re-run. |
+| `amd-npu enable [--yes]` | Downloads Whisper (620 MB, asks first), starts `amd-npu.service`, and, after showing the change and asking, points Voxtype at it, switching its engine to Whisper if another one is selected. Your previous Voxtype values are saved. Installs both guards (the dictation guard asks first; the meeting guard changes no Voxtype setting and is explained as it's turned on). Also applies a plugin update's new proxy and service files. Safe to re-run. |
 | `amd-npu status [--json]` | Server, Whisper, firmware, Voxtype backend, last dictation, loaded model, memory |
 | `amd-npu doctor` | `status`, browser-protection checks, and a live transcription request |
 | `amd-npu ping` | Quiet Whisper check: `ok <seconds>` or `fail <reason>` |
@@ -247,7 +254,7 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
 | `amd-npu resume` | Brings Whisper back on the NPU and dictation with it |
 | `amd-npu hide-npu <command>` | Runs a program with the NPU hidden from it, e.g. a ROCm app (see below) |
 | `amd-npu f9 toggle` / `hold` | Tap F9 to start and tap again to stop, or back to holding it (Omarchy's default); the card's **F9** row does the same |
-| `amd-npu disable` | Puts Voxtype's `[whisper]` settings (and engine) back as long as `[whisper]` still points at the NPU (changed keys are named), removes the dictation guard and stops the server (frees the NPU and port 52625) |
+| `amd-npu disable` | Puts Voxtype's `[whisper]` settings (and engine) back as long as `[whisper]` still points at the NPU (changed keys are named), removes the dictation guard and the meeting guard and stops the server (frees the NPU and port 52625) |
 | `amd-npu remove` | `disable` + delete the services; asks before deleting models, settings, old backups, packages and the memlock setting |
 
 ## What it changes on your system
@@ -264,7 +271,7 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
   `amd-npu-meeting-guard.service` (runs `~/.local/share/amd-npu/meeting-guard.py`).
   All are sandboxed: read-only system and home (FastFlowLM can't write its models folder), private
   `/tmp`, no extra privileges or capabilities, and a system-call filter; `systemd-analyze --user
-  security amd-npu` rates them 1.8 ("OK"). Settings live in `~/.config/amd-npu/server.env` (which
+  security amd-npu` rates them 1.8 or better ("OK"). Settings live in `~/.config/amd-npu/server.env` (which
   model, Whisper on or off, context length, allowed browser origins) and `card.json` (the silence
   warning).
 - **Models:** `~/.config/flm/models/`.
@@ -292,6 +299,23 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
   (or `amd-npu remove`) deletes the file and reloads Hyprland.
 - **Microphone:** the card's mic picker changes the system default input for all apps, like
   Omarchy's audio panel; nothing changes unless you pick one.
+
+### What it does to other programs
+
+- **Your account only.** Everything runs as user services of your account; root (sudo) is used only
+  by `amd-npu install` and `remove`, for the packages and the memlock file.
+- **It signals one program: Voxtype, and only yours.** The meeting guard sends SIGKILL to this
+  account's `voxtype` daemon (through a pidfd, after re-checking its name, UID and start time, so a
+  reused process ID is never hit) and to `voxtype.service`'s processes, and may stop
+  `voxtype.service` after a repeat. Nothing else is ever signalled.
+- **Only when it matters:** a Voxtype meeting is starting (or running) while port 52625 isn't held by
+  your account, so the audio could reach another account. It kills rather than stops because every
+  graceful stop in Voxtype sends the buffered audio first.
+- **Sandboxed:** the guard's service has no network (local sockets only), a read-only system and home,
+  and one writable folder of its own; `systemd-analyze --user security amd-npu-meeting-guard` rates it 1.3.
+- **To turn it off:** `amd-npu disable` (or `remove`) takes both guards away.
+- **The terminal chat** (`amd-npu chat`) only speaks plain `http://` to `127.0.0.1:52625` over a direct
+  socket, so proxy settings in your environment never apply to it.
 
 ## Good to know
 
@@ -377,6 +401,9 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
     meeting starts again within 2 minutes (auto-record during a call), the guard leaves Voxtype
     stopped, dictation too, until you run `systemctl --user start voxtype` once `amd-npu doctor` is green
     (systemd shows it as `failed` meanwhile, because its last exit was the guard's kill).
+  - **Write the endpoint as `http://127.0.0.1:52625`.** A hand-written `http://localhost:52625` counts as
+    ours for the meeting guard, but `amd-npu status` and the dictation guard see it as "another remote
+    server", so the dictation guard doesn't run for it.
   - **Don't press Finish** on Voxtype's "A meeting didn't finish" notice after the guard stopped a
     meeting, until `amd-npu doctor` is green: it would send any audio Voxtype kept to whoever holds the
     port. Discard it with `voxtype meeting recover --discard <id>` instead.

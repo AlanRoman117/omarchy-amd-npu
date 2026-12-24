@@ -16,27 +16,29 @@ see `to-do.md`. Renamed from `omarchy-npu-dictation` in 0.2.0.
 | `Widget.qml` | Bar icon + popup card, built on Omarchy's `Panel` + `KeyboardPanel` (same pattern as `plugins/panels/power/Panel.qml`). IPC target `alanroman117.amd-npu`: `open`, `close`, `toggle`, `refresh`, `chat`. Chat opens a plain floating terminal (`xdg-terminal-exec --app-id=org.omarchy.terminal`), not `omarchy-launch-floating-terminal-with-presentation`, whose logo and "press any key" don't suit a chat |
 | `bin/amd-npu` | Setup, dictation and model commands (`amd-npu help`) |
 | `lib/chat.py` | Terminal chat, stdlib only (its own file because an interactive script can't read the terminal if its code comes in on stdin). Turns readline's bracketed paste back on (Python disables it), so a multi-line paste is one message; test with a pty sending `ESC[200~...ESC[201~`. Word wrap, theme colours and animations: see "Terminal chat" below and `docs/chat-ui-notes.md` |
-| `tests/` | Chat tests, stdlib only, no NPU: `test_chat.py` (run `python3 -I tests/test_chat.py`), `fake_server.py` (FastFlowLM-shaped SSE on 127.0.0.1:47000-49000), `pty_chat.py` (the chat in a pty, rendered by `vt.py`), `bench_chat.py` (CPU, writes and bytes per token), `demo.py` (a scripted chat in your own terminal) |
+| `tests/` | Stdlib only, no NPU (`tests/README.md` says how to run them). Chat: `test_chat.py`, `fake_server.py` (FastFlowLM-shaped SSE on 127.0.0.1:47000-49000), `pty_chat.py` (the chat in a pty, rendered by `vt.py`), `bench_chat.py` (CPU, writes and bytes per token), `demo.py` (a scripted chat in your own terminal). Meeting guard: `test_meeting_guard.py` (unit + stub-daemon timing; `MG_SYSTEMD=1` adds transient path-unit tests), `test_cli_meeting.sh` (bin/amd-npu wiring in a sandbox), `test_units.sh` (systemd-analyze); stand-ins in `tests/fakebin` and `tests/clibin`, safety interlocks in `guard_harness.py` |
 | `systemd/amd-npu.service` | FastFlowLM on `127.0.0.1:6669` (a browser "bad port"), `--cors 0`. Reads `%E/amd-npu/server.env` (`FLM_LLM`, `FLM_ASR`, `FLM_CTX`, `FLM_EMBED`); `%E` = `$XDG_CONFIG_HOME`, which FastFlowLM also uses. Sandboxed (0.8.0): `PrivateUsers`, read-only models dir, `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp`, `SystemCallFilter=@system-service`, empty capability set, `RestrictAddressFamilies`, `ProtectProc=invisible` and more; the server scores 1.8 and the proxy 1.6 (0.14.0 added `PrivateDevices=yes`) in `systemd-analyze --user security`. FastFlowLM writes nothing in `$HOME` at runtime. `Wants=` the proxy |
 | `lib/proxy.py` + `systemd/amd-npu-proxy.service` | The public API on `127.0.0.1:52625`. `enable` copies `proxy.py` to `~/.local/share/amd-npu/`. Default-deny: only the exact method+path pairs in `ROUTES` are forwarded (`/api/pull`, `/load`, `/api/cancel`, `/api/npu/status` are refused); non-plain targets (`%`, trailing `/`, absolute form) get 400 (Python itself collapses a leading `//`). Refuses foreign `Origin`/`Sec-Fetch-Site` (allowlist `AMD_NPU_ALLOWED_ORIGINS`, `*` ignored), bad `Host`, non-JSON bodies on JSON endpoints, models that aren't downloaded (JSON `model` and `name`; multipart must have at most one real `model` field), duplicate/negative/CL+TE lengths. Sets Content-Length itself, 60 s per whole request, 16 concurrent requests (taken after the request arrives), and authenticates every connection it opens to 6669 (0.12.1, HANCORE's second note on 3a5bff5): it connects first, then requires the server end of that exact TCP 4-tuple (local 127.0.0.1:6669, remote our ephemeral port, ESTABLISHED, exactly one) to be this UID in `/proc/net/tcp`, retrying ~50 ms while the accepted socket settles, and only then sends the request (`upstream_connection_owned`). The old 5 s cached listener check left a window where FastFlowLM could exit and another account bind 6669. No cache: ~1 ms per request. Refuses a JSON `backend` key (FastFlowLM 1.0.9). `PartOf=amd-npu.service`; since 0.12.0 it takes its listening socket from `amd-npu-proxy.socket` (fd 3) and binds itself only when started without it |
 | `systemd/amd-npu-proxy.socket` | Holds 127.0.0.1:52625 for this account (`WantedBy=sockets.target`) so the port is never free between proxy/server restarts or while released. `enable` migrates (stops the old proxy, `enable --now` the socket); `disable` lets it go |
 | `lib/dictation-guard.py` | Voxtype's `[output] pre_recording_command`, copied to `~/.local/share/amd-npu/`: cancels the recording (`voxtype record cancel`) and notifies when Voxtype is in remote mode at our URL and 52625's listener isn't this UID. Stdlib only |
 | `lib/meeting-guard.py` + `systemd/amd-npu-meeting-guard.{path,service}` | The meeting guard (see "Meeting guard" below): the path unit watches `%t/voxtype/meeting_state`, the oneshot runs the script (copied to `~/.local/share/amd-npu/`), which SIGKILLs the Voxtype daemon when a meeting runs while 52625 isn't this UID's. Stdlib only |
-| `tests/` | `test_meeting_guard.py` (unit + stub-daemon timing; `MG_SYSTEMD=1` adds transient path-unit tests), `test_cli_meeting.sh` (bin/amd-npu wiring in a sandbox), `test_units.sh` (systemd-analyze). Stand-ins in `tests/fakebin` and `tests/clibin`; `guard_harness.py` holds the safety interlocks |
 
 Modes, all driven by `server.env`: **whisper** (`FLM_LLM=` empty), **share** (LLM + `FLM_ASR=1`),
 **exclusive** (LLM + `FLM_ASR=0`, Voxtype switched to `mode = "local"`, notifications both ways).
 `FLM_EMBED=1` (`amd-npu embed on`, 0.10.0) adds the embedding model in any mode; `env_write` keeps it
 unless told otherwise, so `unload`, `resume` and `enable` don't drop it.
 
-## Current state (2026-10-02)
+## Current state (2026-12-24)
 
-- Version 0.10.0 (embeddings: `amd-npu embed on|off|status`, `FLM_EMBED`, 2026-10-15). PRs #1-#26 are merged and `main` is what's installed. Live-checked 2026-10-15 on the Z13: `embed on` next to Whisper, 0.26 s per embedding, dictation 3.3 s alone and +0.3 s behind one embedding call (+9 s behind a batch of 32: callers keep batches at 1 to 2 texts). Public on GitHub since
-  2026-09-30.
-- **This is already the "proper" plugin.** Omarchy has no plugin store or registry: a plugin is a
-  git repo with `manifest.json`, installed with `omarchy plugin add <git url>`, and sharing means
-  posting that line (Omarchy Discussions, Discord). Omarchy never runs plugin install hooks or
-  sudo, and plugins land disabled, so the card guides setup instead (see the setup states below).
+- Version 0.15.0: the Voxtype 1.3 round, the terminal chat's word wrap, theme colours and
+  animations, and the meeting guard (Fable gates passed, live-tested with the owner on 2026-12-24).
+  Public on GitHub since 2026-09-30 and listed on the **Omarchy plugin marketplace** (a reviewer's
+  notes there led to 0.11.1 and 0.11.2). A plugin is still a git repo with `manifest.json`,
+  installed with `omarchy plugin add <git url>`. Omarchy never runs plugin install hooks or sudo,
+  and plugins land disabled, so the card guides setup instead (see the setup states below).
+- Embeddings (0.10.0, live-checked 2026-10-15 on the Z13): 0.26 s per embedding next to Whisper,
+  dictation 3.3 s alone and +0.3 s behind one embedding call (+9 s behind a batch of 32: callers
+  keep batches at 1 to 2 texts).
 - The maintainer's Voxtype config has **no `[osd]` section** (default `top_margin` 0.85) since
   0.6.0; the countdown positions itself.
 - The maintainer's Z13 normally runs **Whisper only** (`FLM_LLM=` empty), with Voxtype on the NPU.
@@ -270,6 +272,11 @@ because only NPU dictations are counted.
     into a 300 ms run was lost, so the guard re-reads `meeting_state` before exiting and checks again if
     it changed (a few ms window remains between that read and systemd's re-watch). **The default start
     limit (5 in 10 s) failed the path unit for good** on the sixth write: `StartLimitIntervalSec=0`.
+  - **Rolling back** to 0.14.0 or earlier leaves the meeting-guard units enabled: harmless (the
+    script is still in `~/.local/share/amd-npu/` and only acts in a meeting with the port unsafe, and
+    0.14's `remove` deletes that folder, after which the oneshot just fails). To clean up:
+    `systemctl --user disable --now amd-npu-meeting-guard.path`, then delete
+    `~/.config/systemd/user/amd-npu-meeting-guard.{path,service}` and `systemctl --user daemon-reload`.
   - **Wiring.** `enable` installs both units and the script, `restart`s the path unit (a fresh watch
     for an updated unit) and starts the service once (a meeting may already be running); `disable`
     stops them before letting the socket go; `remove` deletes units, backups and the stamp.
@@ -588,7 +595,7 @@ because only NPU dictations are counted.
     path and of the voxtype binary, taken by `vox_cache_load`'s Python run (`shutil.which`, no extra fork):
     an `mtime -nt` test missed `cp -p` restores, package upgrades (mtime kept) and sandbox runs with a
     temp config but the real runtime dir. No ident (cache not loaded, e.g. right after a `set`) means no
-    cache. A timeout (`timeout 3`) isn't remembered; an old Voxtype's failure is (`unknown`), so it isn't
+    cache. A timeout (`timeout 3`) is remembered as `timeout@<epoch>` and read as unknown for 60 s, then asked again; an old Voxtype's failure is (`unknown`), so it isn't
     exec'd every 5 s. There is no
     `config validate`. `config get` uses the same loader as the daemon. `voxtype config set` refuses
     bad values (rc 2) but replaces a symlinked config with a regular file, so we never shell out to

@@ -75,18 +75,18 @@
 Follow-up tests:
 - [ ] Does the daemon apply a changed `max_duration_secs` without a restart? (The card follows it live.)
 - [ ] A non-English `language` clip: does FastFlowLM honour `language`?
-- [ ] Re-run the checks on Voxtype 1.3.1.
+- [ ] Re-run the checks on Voxtype 1.3.2 (the meeting code was read for 1.3.2; the rest of the round was 1.3.0).
 - [ ] One Voxtype restart per command (`disable` and `enable` restart it twice).
 - [ ] Don't record our own endpoint as the "original" `[whisper]` (old installs hold `mode local` plus our endpoint).
-- [ ] Retake the README screenshots in Jade Horse (the waveform looks different now).
+- [x] Retake the README screenshots in Jade Horse (done 2026-12-24; the two model shots stay Osaka Jade, still accurate).
 - [ ] Card meeting UI (the state file stays idle; use `meeting_state`): only if a user asks.
 
 ## Meeting guard (2026-12-24)
-- [ ] Live test with the owner (checklist kept in the lab, `voxtype13/meeting-guard/LIVE-TEST.md`), then the Fable review gate.
+- [x] Live test with the owner (checklist kept in the lab, `voxtype13/meeting-guard/LIVE-TEST.md`) and the Fable review gates (2026-12-24: all steps passed, kills in 47-54 ms).
 - [ ] Optional add-on if the gate wants it: keep the guard running during a meeting and recheck the
       port every 0.5 s (closes most of the "port lost mid-meeting" window; costs a live process per meeting).
 - [ ] Re-read Voxtype's meeting code (`src/daemon.rs` start/stop, `meeting_state` writes) on every Voxtype release.
-- [ ] Card: `status --json` has `meetingGuard` (null/active/off/blind); show it only if a user asks.
+- [x] Card: shows VOXTYPE STOPPED (`voxtypeRunning`) and a red line when `meetingGuard` is off or blind (2026-12-24).
 
 ## Upstream (Voxtype), drafts for the owner to post
 - [ ] **Chip shows the wrong model.** In remote mode the overlay chip shows the local model key
