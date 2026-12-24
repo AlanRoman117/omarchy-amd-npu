@@ -296,6 +296,7 @@ class View:
         self.hang = 0  # indent of wrapped lines in this paragraph (list items, indented text)
         self.line_start = True  # the first word of this source line hasn't ended yet
         self.lead = 0  # spaces before that first word
+        self.marker = None  # width up to the end of a list marker, until the item's text starts
         self.src = ""  # start of the source line, for code fences
         self.src_col = 0
 
@@ -362,6 +363,9 @@ class View:
         if not self.word:  # the first character of a word
             if self.line_start:
                 self.lead = self.spaces
+            if self.marker is not None:  # wrapped lines of a list item line up with its text
+                self.hang = min(self.marker + self.spaces, W // 2)
+                self.marker = None
             if self.col + self.spaces + w > W and self.col > self.hang:
                 self._wrap()
             else:
@@ -398,7 +402,8 @@ class View:
         if self.word and self.line_start:
             first = "".join(e[0] for e in self.row[-self.word:])
             if LIST_MARKER.fullmatch(first):
-                self.hang = self.lead + text_width(first) + 1
+                self.marker = self.lead + text_width(first)
+                self.hang = self.marker + 1
             elif first == ">":
                 self.hang = self.lead + 2
             else:
@@ -874,6 +879,9 @@ def ask(view, url, model, messages, think):
                     break
             view.flush(now)
     except KeyboardInterrupt:
+        # The terminal echoed ^C where the cursor was, so the row is redrawn from column 0
+        # rather than recoloured in place.
+        view.dirty = view.eager
         outcome = "stopped"
     except (OSError, ValueError) as error:
         outcome = str(error) or type(error).__name__

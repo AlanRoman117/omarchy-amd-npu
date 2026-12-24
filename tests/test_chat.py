@@ -31,6 +31,7 @@ PARAGRAPH = ("A neural processing unit is a small accelerator built for the matr
 MIXED = ("Lists:\n"
          "- First item in a list that is long enough to wrap.\n"
          "  12. nested numbered item that also wraps around once or twice.\n"
+         "*   Wide marker: the wrapped text lines up with the item text.\n"
          "日本語のテキストも正しく折り返されるべきです。\n"
          "Accents café naïve and an emoji 🚀 here.\n"
          "Link https://example.com/a/very/long/path/that/does/not/fit?q=1 end.\n"
@@ -64,6 +65,11 @@ Lists:
       wraps around
       once or
       twice.
+*   Wide marker:
+    the wrapped
+    text lines up
+    with the item
+    text.
 日本語のテキストも
 正しく折り返される
 べきです。
@@ -94,6 +100,8 @@ Lists:
   enough to wrap.
   12. nested numbered item that also
       wraps around once or twice.
+*   Wide marker: the wrapped text lines
+    up with the item text.
 日本語のテキストも正しく折り返されるべ
 きです。
 Accents café naïve and an emoji 🚀
@@ -113,6 +121,7 @@ multiply on the CPU, the work goes to an array of tiles.
 Lists:
 - First item in a list that is long enough to wrap.
   12. nested numbered item that also wraps around once or twice.
+*   Wide marker: the wrapped text lines up with the item text.
 日本語のテキストも正しく折り返されるべきです。
 Accents café naïve and an emoji 🚀 here.
 Link https://example.com/a/very/long/path/that/does/not/fit?q=1 end.
@@ -307,6 +316,11 @@ class Styles(unittest.TestCase):
         self.assertIsNone(view.timeout(1.0))  # nothing on screen to animate
 
 
+def pty_chat_prose():
+    import fake_server
+    return fake_server.PROSE * 3
+
+
 class Pty(unittest.TestCase):
     """The whole chat in a pseudo-terminal against the fake server."""
 
@@ -334,6 +348,15 @@ class Pty(unittest.TestCase):
         self.assertEqual(raw.count("\033[?25l"), 2)
         self.assertEqual(raw.count("\033[?25h"), 2)
         self.assertTrue(raw.rfind("\033[?25h") > raw.rfind("\033[?25l"))
+        # The terminal echoes ^C where the cursor is; the row is redrawn, so no text is doubled
+        # or shifted: what's on screen is the start of the answer, word for word.
+        lines = self.screen(r, 60).text().split("\n")
+        stop = lines.index("(stopped)")
+        start = max(i for i in range(stop) if lines[i].startswith("fake-model:1b ›"))
+        shown = " ".join(lines[start:stop]).split(" ›", 1)[1].split()
+        prose = pty_chat_prose().split()
+        self.assertEqual(shown[:-1], prose[:len(shown) - 1])
+        self.assertTrue(prose[len(shown) - 1].startswith(shown[-1]))
 
     def test_errors(self):
         r = pty_chat.run(["error", "jsonerr", "midfail", "hello"], cols=80, rate=200, tokens=30)
