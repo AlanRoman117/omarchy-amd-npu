@@ -6,11 +6,17 @@ The pty tests start tests/fake_server.py on a free port above 47000 and run the 
 """
 
 import importlib.util
+import json
 import os
 import random
 import re
+import signal
+import socket
 import sys
 import tempfile
+import termios
+import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -321,13 +327,20 @@ def pty_chat_prose():
     return fake_server.PROSE * 3
 
 
-class Pty(unittest.TestCase):
-    """The whole chat in a pseudo-terminal against the fake server."""
+class PtyHelpers:
+    def assertCursorRestored(self, raw):
+        # Each answer hides the terminal's cursor and shows it again; the chat ends showing it.
+        self.assertGreaterEqual(raw.count("\033[?25h"), raw.count("\033[?25l"))
+        self.assertGreater(raw.rfind("\033[?25h"), raw.rfind("\033[?25l"))
 
     def screen(self, result, cols):
         s = vt.Screen(cols)
         s.feed(result["output"].decode())
         return s
+
+
+class Pty(PtyHelpers, unittest.TestCase):
+    """The whole chat in a pseudo-terminal against the fake server."""
 
     def test_chat_wraps_and_stats(self):
         r = pty_chat.run(["hello", "wide"], cols=50, rate=150, tokens=80)
@@ -336,8 +349,7 @@ class Pty(unittest.TestCase):
         s = self.screen(r, 50)
         self.assertEqual(s.soft_wraps, 0)
         self.assertRegex(s.text(), r"\d+\.\d tok/s · 80 tokens")
-        raw = r["output"].decode()
-        self.assertEqual(raw.count("\033[?25l"), raw.count("\033[?25h") - raw.count("\033[?2004h") * 0)
+        self.assertCursorRestored(r["output"].decode())
 
     def test_ctrl_c_stops_and_restores(self):
         r = pty_chat.run(["hello", "hello"], cols=60, rate=20, tokens=400, interrupt=1.5)
@@ -346,11 +358,13 @@ class Pty(unittest.TestCase):
         self.assertEqual(raw.count("(stopped)"), 2)
         # Every hidden cursor is shown again, and the chat took the next message.
         self.assertEqual(raw.count("\033[?25l"), 2)
-        self.assertEqual(raw.count("\033[?25h"), 2)
-        self.assertTrue(raw.rfind("\033[?25h") > raw.rfind("\033[?25l"))
-        # The terminal echoes ^C where the cursor is; the row is redrawn, so no text is doubled
-        # or shifted: what's on screen is the start of the answer, word for word.
-        lines = self.screen(r, 60).text().split("\n")
+        self.assertCursorRestored(raw)
+        # With the echo off, Ctrl+C prints nothing in the text: what's on screen is the start of
+        # the answer, word for word, and the next prompt follows (stopped) with no blank row.
+        self.assertNotIn("^C", raw)
+        text = self.screen(r, 60).text()
+        self.assertEqual(text.count("(stopped)\nyou ›"), 2)
+        lines = text.split("\n")
         stop = lines.index("(stopped)")
         start = max(i for i in range(stop) if lines[i].startswith("fake-model:1b ›"))
         shown = " ".join(lines[start:stop]).split(" ›", 1)[1].split()
@@ -364,6 +378,8 @@ class Pty(unittest.TestCase):
         self.assertIn("request failed: HTTP 500: Failed to load model!", text)
         self.assertIn("request failed: Max length reached!", text)
         self.assertIn("request failed: Model request failed", text)
+        self.assertEqual(text.count("request failed: "), 3)
+        self.assertRegex(text, r"request failed: HTTP 500: Failed to load model!\nyou ›")  # no blank row
         self.assertRegex(text, r"tok/s · 30 tokens")
         self.assertEqual(r["exit"], 0)
 
@@ -415,6 +431,380 @@ class Pty(unittest.TestCase):
         self.assertNotIn("\001", out)
         self.assertRegex(out, r"m:1b › A neural processing unit is a small accelerator built for the matrix")
         self.assertRegex(out, r"tok/s · 25 tokens\n")
+
+
+# --- hostile and broken servers --------------------------------------------------------------
+
+H = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+
+def ev(obj):
+    data = b"data: " + (obj if isinstance(obj, bytes) else json.dumps(obj).encode()) + b"\n\n"
+    return b"%x\r\n" % len(data) + data + b"\r\n"
+
+
+def tok(text):
+    return ev({"choices": [{"delta": {"content": text}}]})
+
+
+END = ev(b"[DONE]") + b"0\r\n\r\n"
+OK = ("chunk", {"choices": [{"delta": {"content": "hi"}}]})
+DONE = ("done", None)
+BAD = ("error", "bad answer from the server")
+EARLY = ("error", "the connection closed early")
+
+# (name, bytes the server sends then closes, the events expected)
+REPLIES = [
+    ("ok", H + tok("hi") + END, [OK, DONE]),
+    ("negative chunk size", H + b"-5\r\nabc", [BAD]),
+    ("0x chunk size", H + b"0x10\r\n" + b"data: [DONE]\n\n  \r\n0\r\n\r\n", [BAD]),
+    ("garbage chunk size", H + b"zz\r\nabc", [BAD]),
+    ("chunk size too long", H + b"123456789\r\nabc", [BAD]),
+    ("chunk extension", H + b"5;name=x\r\nhello\r\n0\r\n\r\n", [DONE]),
+    ("no CRLF after a chunk", H + b"5\r\nhelloXX5\r\nworld\r\n0\r\n\r\n", [BAD]),
+    ("not HTTP", b"SSH-2.0-OpenSSH_9\r\n\r\n", [("error", "not an HTTP answer")]),
+    ("closed before anything", b"", [EARLY]),
+    ("junk status", b"HTTP/1.1 abc\r\n\r\n", [("error", "not an HTTP answer")]),
+    ("closed mid-stream", H + tok("hi"), [OK, EARLY]),
+    ("short Content-Length body", b"HTTP/1.1 500 X\r\nContent-Length: 50\r\n\r\n{}", [EARLY]),
+    ("event is a list", H + ev([1, 2]) + tok("hi") + END, [OK, DONE]),
+    ("event nested too deep", H + ev(b"[" * 200000) + tok("hi") + END, [OK, DONE]),
+    ("error body nested too deep", b"HTTP/1.1 500 X\r\nContent-Length: 200000\r\n\r\n" + b"[" * 200000,
+     [("error", "HTTP 500: no answer")]),
+    ("non-ASCII digit in Content-Length", b"HTTP/1.1 200 OK\r\nContent-Length: \xb2\r\n\r\ndata: [DONE]\n\n", [BAD]),
+    ("100 Continue first", b"HTTP/1.1 100 Continue\r\n\r\n" + H + tok("hi") + END, [OK, DONE]),
+    ("Content-Length and chunked", b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n"
+     b"Content-Type: text/event-stream\r\n\r\n" + tok("hi") + END, [OK, DONE]),
+    ("last line without newline", b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+     b'data: {"choices": [{"delta": {"content": "hi"}}]}', [OK, DONE]),
+    ("error chunk mid-stream", H + tok("hi") + ev({"error": {"message": "Model request failed"}}) + END,
+     [OK, ("error", "Model request failed")]),
+    ("JSON error with 200", b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n"
+     b'{"error": {"message": "Max length r!"}}', [("error", "Max length r!")]),
+    ("JSON error with 500", b"HTTP/1.1 500 Internal\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n"
+     b'{"error": "x"}', [("error", "HTTP 500: x")]),
+    ("JSON error cut short", b"HTTP/1.1 500 Internal\r\nContent-Length: 13\r\n\r\n{\"error\": \"x\"}",
+     [("error", "HTTP 500: no answer")]),
+    ("nothing after done", H + tok("hi") + END + b"garbage", [OK, DONE]),
+]
+
+
+def parse(data, step=None):
+    reply, events = chat.Reply(), []
+    pieces = [data] if step is None else [data[i:i + step] for i in range(0, len(data), step)]
+    for piece in pieces:
+        events += reply.feed(piece)
+    return events + reply.feed(b"")
+
+
+class Reply(unittest.TestCase):
+    """The answer parser, fed whole and a byte (or a few) at a time."""
+
+    def test_table(self):
+        for name, data, want in REPLIES:
+            for step in (None, 1, 7):
+                if step == 1 and len(data) > 5000:
+                    continue
+                with self.subTest(name=name, step=step):
+                    self.assertEqual(parse(data, step), want)
+
+    def test_limits(self):
+        blob = b"a" * (64 << 10)
+        start = time.monotonic()
+        self.assertEqual(parse(b"HTTP/1.1 200 OK\r\nX: " + blob * 2, 4096)[0][1],
+                         "bad answer from the server (headers too long)")
+        line = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: " + b"a" * (1 << 20) + b"aa"
+        self.assertEqual(parse(line, 65536)[0][1], "bad answer from the server (line too long)")
+        body = b"HTTP/1.1 500 X\r\n\r\n" + b"a" * ((1 << 20) + 2)
+        self.assertEqual(parse(body, 65536)[0][1], "bad answer from the server (too long)")
+        # Byte-at-a-time headers are searched only where new bytes arrived (no quadratic search).
+        self.assertEqual(parse(b"HTTP/1.1 200 OK\r\nX: " + b"a" * 60000 + b"\r\n\r\n", 1), [DONE])
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_control_characters_dropped(self):
+        self.assertEqual(chat.clean("a\x1b]52;c;QUJD\x07b\x9b31m\u202ee\ud83d\u2028\u2066f\x08"),
+                         "a]52;c;QUJDb31mef")
+
+
+class RawServer:
+    """A server on 127.0.0.1 (47000-49000) that answers each connection with the next payload."""
+
+    def __init__(self, payloads):
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        while True:
+            try:
+                self.sock.bind(("127.0.0.1", random.randrange(47000, 49000)))
+                break
+            except OSError:
+                pass
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        self.payloads = list(payloads)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        for payload in self.payloads:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            conn.settimeout(2)
+            try:
+                conn.recv(65536)
+                conn.sendall(payload)
+            except OSError:
+                pass
+            conn.close()
+
+    def close(self):
+        self.sock.close()
+
+
+class Hostile(unittest.TestCase):
+    """Whatever the server sends, the whole chat stays up and says what went wrong."""
+
+    def test_chat_survives(self):
+        cases = [
+            (H + ev([1]) + tok("one") + END, "fake-model:1b › one"),
+            (H + ev({"choices": "abc"}) + tok("two") + END, "fake-model:1b › two"),
+            (H + ev({"choices": [{"delta": "abc"}]}) + tok("three") + END, "fake-model:1b › three"),
+            (H + ev({"choices": [{"delta": {"content": 5}}]}) + tok("four") + END, "fake-model:1b › four"),
+            (H + ev({"usage": {"decoding_speed_tps": "fast", "completion_tokens": []}, "choices": []})
+             + tok("five") + END, "fake-model:1b › five"),
+            (H + ev(b"[" * 200000) + tok("six") + END, "fake-model:1b › six"),
+            (H + ev(b'{"choices":[{"delta":{"content":"a\\ud83d b \\u202eseven"}}]}') + END,
+             "fake-model:1b › a b seven"),
+            (H + b"-5\r\nabc", "request failed: bad answer from the server"),
+            (b"HTTP/1.1 200 OK\r\nX: " + b"a" * (70 << 10), "request failed: bad answer from the server"),
+        ]
+        server = RawServer([c[0] for c in cases])
+        try:
+            r = pty_chat.run([f"q{i}" for i in range(len(cases))], cols=100,
+                             url=f"http://127.0.0.1:{server.port}")
+        finally:
+            server.close()
+        self.assertTrue(all(a["ok"] for a in r["answers"]), r["answers"])
+        self.assertEqual(r["exit"], 0)
+        screen = vt.Screen(100)
+        screen.feed(r["output"].decode())
+        text = screen.text()
+        for _, want in cases:
+            self.assertIn(want, text)
+        self.assertNotIn("tok/s", text)  # the bad usage block isn't shown
+
+
+# --- the keyboard and signals during an answer -----------------------------------------------
+
+def echo_on(fd):
+    return bool(termios.tcgetattr(fd)[3] & termios.ECHO)
+
+
+class Keys(PtyHelpers, unittest.TestCase):
+    def test_typing_during_an_answer(self):
+        state = {}
+
+        def during(s):
+            if "typed" in state:
+                return
+            s.pump(1.0)
+            state["echo"] = echo_on(s.fd)
+            s.send(b"next que")  # typed while the answer streams
+            s.pump(0.3)
+            state["typed"] = len(s.out)
+
+        r = pty_chat.run(["hello", "stion"], cols=60, rate=40, tokens=80, during=during)
+        self.assertFalse(state["echo"], "typed keys are echoed during an answer")
+        text = self.screen(r, 60).text()
+        # Nothing typed landed in the answer; it waited for the next prompt, then went out whole.
+        answer = text.split("you › hello", 1)[1].split("tok/s", 1)[0]
+        self.assertNotIn("que", answer)
+        self.assertIn("you › next question", text)
+        self.assertEqual(text.count("tok/s"), 2)
+        self.assertCursorRestored(r["output"].decode())
+
+    def test_echo_comes_back(self):
+        # (At the prompt readline runs the terminal without echo itself; after the chat quits
+        # the echo must be on again.)
+        server, port = pty_chat.start_server(200, 20)
+        try:
+            s = pty_chat.Session([sys.executable, "-I", pty_chat.CHAT, f"http://127.0.0.1:{port}", "m:1b", "0"],
+                                 60, 24, {"PATH": "/usr/bin", "TERM": "xterm-256color", "LANG": "C.UTF-8"})
+            self.assertTrue(s.wait_for(pty_chat.PROMPT_RX, 10))
+            s.send(b"hello\r")
+            self.assertTrue(s.wait_for(rb"tok/s", 30))
+            s.pump(0.3)
+            s.send(b"/exit\r")
+            self.assertEqual(s.finish(), 0)
+            self.assertTrue(echo_on(s.fd))
+            os.close(s.fd)
+        finally:
+            server.terminate()
+            server.wait()
+            server.stdout.close()
+
+    def test_ctrl_z_is_ignored(self):
+        state = {}
+
+        def during(s):
+            s.pump(1.0)
+            s.send(b"\x1a")
+            s.pump(0.5)
+            with open(f"/proc/{s.pid}/stat") as f:
+                state["state"] = f.read().rsplit(")", 1)[1].split()[0]
+
+        r = pty_chat.run(["hello"], cols=60, rate=40, tokens=80, during=during)
+        self.assertNotEqual(state["state"], "T", "Ctrl+Z stopped the chat mid-answer")
+        self.assertTrue(r["answers"][0]["ok"])
+        self.assertEqual(r["exit"], 0)
+
+    def test_signals_restore_the_terminal(self):
+        server, port = pty_chat.start_server(30, 400)
+        try:
+            for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+                with self.subTest(signal=sig.name):
+                    s = pty_chat.Session([sys.executable, "-I", pty_chat.CHAT, f"http://127.0.0.1:{port}", "m:1b",
+                                          "0"], 60, 24, {"PATH": "/usr/bin", "TERM": "xterm-256color",
+                                                         "COLORTERM": "truecolor", "LANG": "C.UTF-8"})
+                    self.assertTrue(s.wait_for(pty_chat.PROMPT_RX, 10))
+                    s.send(b"hello\r")
+                    s.pump(1.5)
+                    self.assertFalse(echo_on(s.fd))
+                    os.kill(s.pid, sig)
+                    self.assertEqual(s.finish(), 128 + sig)
+                    self.assertTrue(echo_on(s.fd))
+                    raw = bytes(s.out).decode("utf-8", "replace")
+                    self.assertGreater(raw.rfind("\033[?25h"), raw.rfind("\033[?25l"))
+                    os.close(s.fd)
+        finally:
+            server.terminate()
+            server.wait()
+            server.stdout.close()
+
+
+# --- odd input at odd widths (from the review's fuzzer) --------------------------------------
+
+ATOMS = ["word", "a", "supercalifragilisticexpialidocious", " ", "  ", "\n", "\n\n", "\t", "- ", "12. ",
+         "* ", "> ", "```\n", "~~~\n", "日本語", "한글", "🚀", "👨\u200d👩\u200d👧", "e\u0301", "\u0301",
+         "❤\ufe0f", "🇯🇵", "\u200b", "\u00ad", "ｆｕｌｌ", "https://example.com/a/b/c/d/e/f/g?x=1&y=2",
+         "    indented", "x" * 50, ".", ",", "\u202e", "\u2028", "َ", "ก็", "🏽", "\ufeff"]
+ACCENT = "38;2;139;203;177"
+
+
+def fuzz(seed, width, anim, resize=()):
+    rng = random.Random(seed)
+    text = "".join(rng.choice(ATOMS) for _ in range(rng.randint(5, 80)))
+    view, out = make_view(width + 1, anim=anim)
+    view.begin("m ›")
+    view.waiting = None
+    rs, t = random.Random(seed + 1), 100.0
+    for piece in chunks(text, rng, 6):
+        if resize and rs.random() < 0.1:
+            view.term.fixed_width = rs.choice(resize)
+            view.check_size()
+        view.feed(chat.clean(piece), "text", t)
+        view.flush(t)
+        dt = rs.choice([0.01, 0.04, 0.2, 1.0])
+        if anim and dt >= 0.2:
+            view.tick(t + dt / 2)
+        t += dt
+    view.end()
+    screen = vt.Screen(max((width,) + tuple(resize)) + 1)
+    screen.feed("".join(out.data))
+    return text, screen
+
+
+def visible(s):
+    return "".join(c for c in s if not c.isspace())
+
+
+class Fuzz(unittest.TestCase):
+    def test_invariants(self):
+        for width in (3, 10, 20, 39, 79):
+            for seed in range(40):
+                with self.subTest(width=width, seed=seed):
+                    text, a = fuzz(seed, width, True)
+                    _, b = fuzz(seed, width, False)
+                    self.assertEqual(a.soft_wraps, 0)
+                    self.assertEqual(visible(a.text()), visible("m›" + chat.clean(text)))
+                    self.assertEqual(a.text(), b.text())  # animations change colours, never text
+                    for line in a.text().split("\n"):
+                        self.assertLessEqual(sum(vt.width(c) for c in line), width)
+                    left = [c[0] for line in a.lines for c in line if c[0].strip() and ACCENT in c[1]
+                            and "1;" not in c[1]]
+                    self.assertEqual(left, [], "text left in the accent colour")
+
+    def test_resizes(self):
+        for seed in range(40):
+            with self.subTest(seed=seed):
+                text, a = fuzz(seed, 40, True, resize=(20, 40, 10, 60))
+                self.assertEqual(a.soft_wraps, 0)
+                self.assertEqual(visible(a.text()).replace("\ufe0f", ""),
+                                 visible("m›" + chat.clean(text)).replace("\ufe0f", ""))
+
+    def test_review_cases(self):
+        cases = [(10, "12. \t    indented text that goes on"), (10, "\t\t  > quoted text that wraps"),
+                 (79, "intro\n" + " " * 90 + "word more text here"), (79, "- " + " " * 85 + "item text")]
+        for width, text in cases:
+            for anim in (True, False):
+                with self.subTest(width=width, text=text[:12], anim=anim):
+                    view, out = make_view(width + 1, anim=anim)
+                    view.begin("m ›")
+                    view.waiting = None
+                    view.feed(text, "text", 1.0)
+                    view.end()
+                    screen = vt.Screen(width + 1)
+                    screen.feed("".join(out.data))
+                    self.assertEqual(screen.soft_wraps, 0)
+                    self.assertTrue(all(sum(vt.width(c) for c in line) <= width
+                                        for line in screen.text().split("\n")), screen.text())
+
+    def test_tiny_terminals(self):
+        for width in (1, 2, 3, 5):
+            for anim in (True, False):
+                with self.subTest(width=width, anim=anim):
+                    view, out = make_view(width + 1, anim=anim)
+                    view.begin("fake-model:1b ›")
+                    view.waiting = None
+                    view.feed(PARAGRAPH + MIXED, "text", 1.0)
+                    view.end()
+                    screen = vt.Screen(width + 1)
+                    screen.feed("".join(out.data))
+                    self.assertEqual(screen.soft_wraps, 0)
+
+    def test_words_settle_whole(self):
+        view, out = make_view(40)
+        view.begin("m ›")
+        view.waiting = None
+        view.feed("hel", "text", 1.0)
+        view.flush(1.0)
+        view.feed("lo wo", "text", 1.1)
+        view.flush(1.2)  # "hel" is old enough, but "lo" isn't: the word stays new as a whole
+        screen = vt.Screen(41)
+        screen.feed("".join(out.data))
+        word = [c[1] for c in screen.lines[0][4:9]]
+        self.assertEqual(len(set(word)), 1, word)
+        self.assertIn(ACCENT, word[0])
+
+
+class ThemeFiles(unittest.TestCase):
+    def test_refuses_odd_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            fifo = os.path.join(d, "fifo")
+            os.mkfifo(fifo)
+            zero = os.path.join(d, "zero")
+            os.symlink("/dev/zero", zero)
+            deep = os.path.join(d, "deep.toml")
+            with open(deep, "w") as f:
+                f.write("a = " + "[" * 100000 + "]" * 100000)
+            big = os.path.join(d, "big.toml")
+            with open(big, "w") as f:
+                f.write('accent = "#8bcbb1"\n' + "# padding\n" * 10000)
+            start = time.monotonic()
+            for path in (fifo, zero, deep, big, d):
+                with self.subTest(path=os.path.basename(path)):
+                    self.assertEqual(chat.read_theme(path), {})
+            self.assertLess(time.monotonic() - start, 5)
 
 
 if __name__ == "__main__":

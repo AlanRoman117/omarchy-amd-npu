@@ -20,7 +20,9 @@ import re
 import select
 import signal
 import socket
+import stat
 import sys
+import termios
 import time
 import tomllib
 import unicodedata
@@ -51,10 +53,12 @@ except ImportError:
     readline = None
 
 # Model output is printed as text only: terminal control codes (cursor moves, OSC 52 clipboard
-# writes, title changes) that pasted text might coax out of a model are dropped.
-CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# writes, title changes) that pasted text might coax out of a model are dropped, and so are lone
+# surrogates (from JSON \ud83d escapes; they can't be written out), the Unicode line and
+# paragraph separators, and bidi overrides, which would reorder the text around them.
+CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
-FRAME = 0.125  # seconds between animation frames (only while waiting, never while text arrives)
+FRAME = 0.25  # seconds between animation frames (only while waiting, never while text arrives)
 FADE = 0.15  # how long new text keeps the accent colour
 STALL = 0.8  # no text for this long: the cursor starts to pulse
 CURSOR = "▌"
@@ -71,6 +75,11 @@ def clean(text):
 
 @functools.lru_cache(maxsize=4096)
 def _wide_width(ch):
+    if ch == "\ufe0f":
+        # Emoji presentation: terminals that know graphemes (foot, kitty, ghostty) draw the
+        # character before it two columns wide. Counting one more column is harmless where they
+        # don't; counting none would make the line too long where they do.
+        return 1
     if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
         return 0
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
@@ -99,10 +108,18 @@ def anim_wanted(env, argv):
 
 
 class Term:
-    """What the output can do: plain (pipe), dumb (wrap only), or ANSI with a colour depth."""
+    """What the output can do: plain (pipe), dumb (wrap only), or ANSI with a colour depth.
 
-    def __init__(self, out, env, anim=True):
+    `keys` is the terminal the user types into (stdin), when it is one: during an answer its echo
+    is off, so keys typed meanwhile don't land in the middle of the text (they still reach the
+    next prompt), and Ctrl+Z is ignored, so the answer can't be stopped with the cursor hidden.
+    """
+
+    def __init__(self, out, env, anim=True, keys=None):
         self.out = out
+        self.keys = keys
+        self._saved = None  # termios of `keys` while its echo is off
+        self._tstp = None  # SIGTSTP handler to put back
         try:
             self.tty = out.isatty()
             self.fd = out.fileno()
@@ -133,16 +150,65 @@ class Term:
             cols = 80
         # The last column stays free: the terminal never sits in its "pending wrap" state, so the
         # column we count is always the one it's at, and the trailing cursor always fits.
-        return max(cols - 1, 10)
+        return max(cols - 1, 1)
+
+    def quiet(self):
+        """An answer starts: no echo of typed keys (ISIG stays, so Ctrl+C works), no Ctrl+Z."""
+        if self.keys is not None and self._saved is None:
+            try:
+                self._saved = termios.tcgetattr(self.keys)
+                attrs = list(self._saved)
+                attrs[3] &= ~termios.ECHO
+                termios.tcsetattr(self.keys, termios.TCSANOW, attrs)
+            except (termios.error, OSError):
+                self._saved = None
+        if self.tty and self._tstp is None and hasattr(signal, "SIGTSTP"):
+            try:
+                self._tstp = signal.signal(signal.SIGTSTP, signal.SIG_IGN)
+            except (ValueError, OSError):  # not the main thread
+                self._tstp = None
+
+    def loud(self):
+        """The answer is over (or the chat is quitting): echo and Ctrl+Z as they were."""
+        if self._saved is not None:
+            saved, self._saved = self._saved, None
+            try:
+                termios.tcsetattr(self.keys, termios.TCSANOW, saved)
+            except (termios.error, OSError):
+                pass
+        if self._tstp is not None:
+            tstp, self._tstp = self._tstp, None
+            try:
+                signal.signal(signal.SIGTSTP, tstp)
+            except (ValueError, OSError, TypeError):
+                pass
+
+
+THEME_MAX = 64 << 10  # a colors.toml is under 1 KiB; anything over this isn't one
 
 
 def read_theme(path=THEME_FILE):
-    """The palette keys used here from Omarchy's colors.toml, with omarchy-theme-color's fallbacks."""
+    """The palette keys used here from Omarchy's colors.toml, with omarchy-theme-color's fallbacks.
+
+    Only a regular file of at most THEME_MAX bytes is read (never a FIFO, a device or a huge
+    file), and anything wrong with it, deep nesting included, means no theme.
+    """
     try:
-        with open(path, "rb") as f:
-            data = tomllib.load(f)
-    except (OSError, ValueError):
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
         return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > THEME_MAX:
+            return {}
+        raw = os.read(fd, THEME_MAX + 1)
+        if len(raw) > THEME_MAX:
+            return {}
+        data = tomllib.loads(raw.decode("utf-8"))
+    except Exception:  # OSError, UnicodeDecodeError, TOMLDecodeError, RecursionError, ...
+        return {}
+    finally:
+        os.close(fd)
     # Only plain #rrggbb values reach an escape sequence (themes can come from anyone).
     colours = {k: v for k, v in data.items() if isinstance(v, str) and HEX.fullmatch(v)}
 
@@ -322,6 +388,9 @@ class View:
                     self._space(t)
             elif ch == " ":
                 self._space(t)
+            elif ch == "\ufe0f" and (self.spaces or not self.row or self.row[-1][0] == " "
+                                     or (not self.word and not self.fence)):
+                continue  # emoji presentation after a space (or a wide character): nothing to change
             else:
                 w = char_width(ch)
                 self.src_col += w
@@ -341,6 +410,8 @@ class View:
             self.spaces += 1
 
     def _put(self, ch, w, style, t):
+        if ch == " ":
+            t = 0  # spaces are never "new": they settle with nothing (see _settle)
         self.row.append([ch, w, style, t])
         self.col += w
         if t:
@@ -351,27 +422,33 @@ class View:
     def _add(self, ch, w, t):
         W = self.width
         if w == 0:  # combining marks ride on the character before them
+            if self.spaces and not self.word:  # ... a space, if that came last
+                for _ in range(min(self.spaces, max(0, W - self.col))):
+                    self._put(" ", 1, self.style, 0)
+                self.spaces = 0
             self._put(ch, 0, self.style, t)
             if self.word:
                 self.word += 1
             return
         if self.fence:  # code: whitespace matters, so break at the edge instead of between words
             if self.col + w > W and self.col > self.hang:
-                self._wrap()
+                self._break(ch)
             self._put(ch, w, self.style, t)
             return
         if not self.word:  # the first character of a word
             if self.line_start:
                 self.lead = self.spaces
             if self.marker is not None:  # wrapped lines of a list item line up with its text
-                self.hang = min(self.marker + self.spaces, W // 2)
+                self.hang = self._cap(self.marker + self.spaces)
                 self.marker = None
             if self.col + self.spaces + w > W and self.col > self.hang:
                 self._wrap()
             else:
-                for _ in range(self.spaces):
+                # At the start of a line there may be more spaces than room: keep what fits.
+                n = min(self.spaces, max(0, W - self.col - w))
+                for _ in range(n):
                     self._put(" ", 1, self.style, 0)
-                self.word_lead = self.spaces
+                self.word_lead = n
             self.spaces = 0
         elif self.col + w > W:  # the word in progress has reached the edge
             word_w = sum(e[1] for e in self.row[-self.word:])
@@ -384,9 +461,22 @@ class View:
                     self._put(*e)
                 self.word = n
             else:  # longer than a whole line (a URL, a hash): break it at the edge
-                self._wrap()
+                self.word += self._break(ch)
         self._put(ch, w, self.style, t)
         self.word += 1
+
+    def _break(self, ch):
+        """Break at the edge; U+FE0F takes the character it widens (and its marks) along."""
+        moved = []
+        if ch == "\ufe0f" and self.row and self.row[-1][0] != " ":
+            k = 1
+            while k < len(self.row) and self.row[-k][1] == 0:
+                k += 1
+            moved = self._retract(k)
+        self._wrap()
+        for e in moved:
+            self._put(*e)
+        return len(moved)
 
     def _retract(self, n):
         removed = self.row[len(self.row) - n:]
@@ -408,10 +498,14 @@ class View:
                 self.hang = self.lead + 2
             else:
                 self.hang = self.lead
-            self.hang = min(self.hang, self.width // 2)
+            self.hang = self._cap(self.hang)
             self.line_start = False
         self.word = 0
         self.word_lead = 0
+
+    def _cap(self, hang):
+        """An indent leaves at least half the line, and room for a wide character."""
+        return max(0, min(hang, self.width // 2, self.width - 2))
 
     def _wrap(self):
         """A line break the model didn't write: the paragraph goes on at its indent."""
@@ -446,8 +540,11 @@ class View:
         # Colour codes go out only when the colour changes; the terminal keeps the last one
         # between writes, and every answer and line ends with a reset.
         sgr, out, cur = self.pal.sgr, [], self.sgr_now
-        for ch, _, style, t in entries:
-            if ch == " ":  # a space looks the same in any foreground colour
+        last = len(entries) - 1
+        for i, (ch, _, style, t) in enumerate(entries):
+            # A space looks the same in any foreground colour, unless a mark sits on it (one may
+            # still come when it is the last thing written).
+            if ch == " " and i < last and entries[i + 1][1]:
                 out.append(ch)
                 continue
             s = sgr["fresh"] if t else sgr[style]
@@ -473,6 +570,9 @@ class View:
         if not self.eager:  # dumb terminal: hold back the word in progress until it ends
             n -= self.word + self.word_lead
         start = self.shown
+        if self.repaint is not None:  # a mark can't be redrawn without the character it sits on
+            while self.repaint > 0 and self.row[self.repaint][1] == 0:
+                self.repaint -= 1
         if not self.dirty and self.repaint is not None and self.repaint < self.shown:
             # Recolour the last few characters in place: step back over them, if their widths
             # are ones every terminal agrees on, else redraw the row.
@@ -516,20 +616,32 @@ class View:
         """Text older than FADE (all of it when now is None) takes its own colour."""
         if not self.fresh:
             return
+        # Whole words settle together: a word's colour never changes in its middle. A word is a
+        # run of characters between spaces; a wide (CJK) character is a word of its own.
         cutoff = None if now is None else now - FADE
         row, first, keep = self.row, None, None
-        for i in range(min(self.fresh_at, len(row)), len(row)):
-            e = row[i]
-            if not e[3]:
+        n = len(row)
+        i = min(self.fresh_at, n)
+        while i < n:
+            if row[i][0] == " ":
+                i += 1
                 continue
-            if cutoff is None or e[3] <= cutoff:
-                e[3] = 0
-                self.fresh -= 1
-                if first is None and i < self.shown:
-                    first = i
-            elif keep is None:
+            j = i + 1
+            if row[i][1] != 2:
+                while j < n and row[j][0] != " " and row[j][1] != 2:
+                    j += 1
+            newest = max(e[3] for e in row[i:j])
+            if newest and (cutoff is None or newest <= cutoff):
+                for k in range(i, j):
+                    if row[k][3]:
+                        row[k][3] = 0
+                        self.fresh -= 1
+                        if first is None and k < self.shown:
+                            first = k
+            elif newest and keep is None:
                 keep = i
-        self.fresh_at = len(row) if keep is None else keep
+            i = j
+        self.fresh_at = n if keep is None else keep
         if first is not None and (self.repaint is None or first < self.repaint):
             self.repaint = first
         if cutoff is None:
@@ -548,18 +660,24 @@ class View:
         if self.col > w and self.row:
             # The terminal has re-flowed (or cut) this row, so it can't be redrawn: keep what's on
             # screen and go on below it.
+            # (Its newest word may keep the accent colour: recolouring it would need its position.)
             carry = self.row[self.shown:]
             if self.overlay:
                 self.buf.append("\033[K")
                 self.overlay = 0
             self.buf.append("\n")
             word = min(self.word, len(carry))
+            self.hang = self._cap(self.hang)
             self._new_row()
-            self.row = carry
-            self.col = sum(e[1] for e in carry)
-            self.fresh = sum(1 for e in carry if e[3])
-            self.word = word
-        self.hang = min(self.hang, w // 2)
+            for _ in range(self.hang):
+                self._put(" ", 1, "text", 0)
+            while carry and carry[0][0] == " ":
+                carry.pop(0)
+            for e in carry:
+                self._put(*e)
+            self.word = min(word, len(carry))
+            self.spaces = 0  # no stray space before the next word
+        self.hang = self._cap(self.hang)
 
     def flush(self, now=None):
         if now is not None:
@@ -568,9 +686,13 @@ class View:
         self._cursor(self.pal.sgr["cursor"])
         if not self.active:
             self._colour("")
+        self._emit()
+
+    def _emit(self):
+        # The buffer is emptied before writing, so a failed write is never sent again.
         if self.buf:
-            self._write("".join(self.buf))
-            self.buf = []
+            data, self.buf = "".join(self.buf), []
+            self._write(data)
 
     # -- animation (only between tokens)
 
@@ -583,14 +705,14 @@ class View:
         due = []
         if self.fresh:  # settle the last words once the text pauses (batches settle the rest)
             due.append(self.last_text + FADE)
-        if self.style == "text" and self.last_text:
+        if self.last_text:  # answer or thinking text: pulse the cursor once it stalls
             due.append(self.last_text + STALL if now < self.last_text + STALL else now + FRAME)
         return max(0.01, min(due) - now) if due else None
 
     def _cursor(self, sgr, redraw=False):
         """The block that trails the text, drawn just after it (the terminal's cursor sits on it)."""
         if not (self.active and self.term.anim and self.waiting is None and self.width is not None
-                and self.style != "think" and self.col < self.width):
+                and self.col < self.width):
             return
         if self.overlay and not redraw:
             return
@@ -610,12 +732,10 @@ class View:
                 self._cursor(self.pal.pulse[self._level(now, 0)], redraw=True)
             else:
                 self._cursor(self.pal.sgr["cursor"])
-        if self.buf:
-            self._write("".join(self.buf))
-            self.buf = []
+        self._emit()
 
     def _level(self, now, offset):
-        phase = (now - (self.waiting or 0)) / 1.2 - offset
+        phase = (now - (self.waiting or 0)) / 1.6 - offset
         n = len(self.pal.pulse)
         tri = abs((phase % 1.0) * 2 - 1)  # 1 -> 0 -> 1 over a period
         return min(n - 1, int((1 - tri) * n))
@@ -644,18 +764,23 @@ class View:
 
     def begin(self, label):
         """Start an answer row with the model's name; the pulse runs until the first token."""
-        self.check_size()
-        if self.width is None:
-            self.buf.append(label + " ")
-        else:
-            for ch in label:
-                self._put(ch, char_width(ch), "label", 0)
-            self._put(" ", 1, "text", 0)
-            self.line_start = True
+        self.term.quiet()
         self.active = True
         self.waiting = time.monotonic()
         if self.term.anim:
             self.buf.append("\033[?25l")  # the drawn cursor stands in for the terminal's
+        self.check_size()
+        if self.width is None:
+            self.buf.append(label + " ")
+        else:
+            for ch in label:  # (only a very narrow terminal breaks the name)
+                w = char_width(ch)
+                if self.col + w > self.width and self.col:
+                    self._wrap()
+                self._put(ch, w, "label", 0)
+            if self.col < self.width:
+                self._put(" ", 1, "text", 0)
+            self.line_start = True
         self.flush()
 
     def end(self):
@@ -681,7 +806,10 @@ class View:
         self.last_text = 0.0
         if self.term.anim:
             self.buf.append("\033[?25h")
-        self.flush()
+        try:
+            self.flush()
+        finally:
+            self.term.loud()
 
 
 # --- talking to the server ----------------------------------------------------------------------
@@ -690,7 +818,186 @@ def error_text(obj):
     err = obj.get("error") if isinstance(obj, dict) else None
     if isinstance(err, dict):
         err = err.get("message") or err.get("code")
-    return clean(str(err)) if err else None
+    return clean(str(err))[:300] if err else None
+
+
+def _loads(data):
+    """json.loads, or None for anything that isn't JSON (deep nesting included)."""
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError):
+        return None
+
+
+class BadReply(Exception):
+    pass
+
+
+CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]{1,8}")
+STATUS_LINE = re.compile(r"HTTP/1\.[01] ([1-5][0-9][0-9])(?: .*)?")
+DIGITS = re.compile(r"[0-9]{1,15}")
+
+
+class Reply:
+    """One HTTP answer from the server, parsed as its bytes arrive (no socket here, so it's testable).
+
+    Knows what the proxy and FastFlowLM send: a chunked event stream, or a JSON error with a
+    Content-Length (a body that runs to the close also works). Anything else, or anything too big,
+    ends the answer with an error, never silently as a normal end. feed() returns a list of
+    (kind, value) with kind chunk (a parsed event, a dict), error (a message) or done.
+    """
+
+    MAX_HEAD = 64 << 10  # response headers
+    MAX_LINE = 1 << 20  # an event line still without its newline
+    MAX_JSON = 1 << 20  # a JSON error body
+
+    def __init__(self):
+        self.raw = bytearray()  # bytes not decoded yet
+        self.scan = 0  # where to look for the end of the headers next
+        self.status = None
+        self.chunked = False
+        self.length = None  # Content-Length, when not chunked
+        self.left = 0  # bytes left in the current chunk
+        self.crlf = False  # the CRLF after a chunk is still to come
+        self.body = bytearray()  # decoded body not parsed yet
+        self.line_scan = 0  # where to look for the next newline in body
+        self.got = 0  # body bytes so far (for Content-Length)
+        self.json = False
+        self.eof = False  # the connection closed
+        self.ended = False  # the body is complete
+        self.over = False  # an error or the end was reported: nothing more
+
+    def feed(self, data):
+        """Bytes as they arrive; b"" when the connection has closed."""
+        if self.over:
+            return []
+        if not data:
+            self.eof = True
+        self.raw += data
+        try:
+            events = self._parse()
+        except BadReply as error:
+            events = [("error", str(error))]
+        if any(kind != "chunk" for kind, _ in events):
+            self.over = True
+        return events
+
+    def _parse(self):
+        while self.status is None:
+            end = self.raw.find(b"\r\n\r\n", self.scan)
+            if end < 0:
+                if len(self.raw) > self.MAX_HEAD:
+                    raise BadReply("bad answer from the server (headers too long)")
+                if self.eof:
+                    raise BadReply("the connection closed early")
+                self.scan = max(0, len(self.raw) - 3)  # only new bytes are searched next time
+                return []
+            head = bytes(self.raw[:end])
+            del self.raw[:end + 4]
+            self.scan = 0
+            lines = head.decode("latin-1").split("\r\n")
+            m = STATUS_LINE.fullmatch(lines[0])
+            if not m:
+                raise BadReply("not an HTTP answer")
+            status = int(m.group(1))
+            if status < 200:  # an interim answer (100 Continue): the real one follows
+                continue
+            headers = {}
+            for line in lines[1:]:
+                key, _, value = line.partition(":")
+                headers[key.strip().lower()] = value.strip()
+            self.status = status
+            self.chunked = "chunked" in headers.get("transfer-encoding", "").lower()
+            length = headers.get("content-length")
+            if length is not None and not self.chunked:
+                if not DIGITS.fullmatch(length):
+                    raise BadReply("bad answer from the server")
+                self.length = int(length)
+            self.json = "json" in headers.get("content-type", "") or status != 200
+        self._decode()
+        return self._events()
+
+    def _decode(self):
+        if not self.chunked:
+            data, self.raw = self.raw, bytearray()
+            if self.length is not None:
+                data = data[:max(0, self.length - self.got)]
+            self.got += len(data)
+            self.body += data
+            if self.length is not None and self.got >= self.length:
+                self.ended = True
+            elif self.eof:
+                if self.length is not None:
+                    raise BadReply("the connection closed early")
+                self.ended = True
+            return
+        while not self.ended:
+            if self.crlf:
+                if len(self.raw) < 2:
+                    break
+                if self.raw[:2] != b"\r\n":
+                    raise BadReply("bad answer from the server")
+                del self.raw[:2]
+                self.crlf = False
+            if self.left == 0:
+                line, sep, _ = self.raw.partition(b"\r\n")
+                if not sep:
+                    if len(self.raw) > 1024:
+                        raise BadReply("bad answer from the server")
+                    break
+                size = line.split(b";", 1)[0].rstrip(b" \t")
+                if not CHUNK_SIZE.fullmatch(size):
+                    raise BadReply("bad answer from the server")
+                del self.raw[:len(line) + 2]
+                if int(size, 16) == 0:
+                    self.ended = True  # (trailers, if any, are ignored)
+                    break
+                self.left = int(size, 16)
+            if not self.raw:
+                break
+            piece = self.raw[:self.left]
+            self.body += piece
+            del self.raw[:len(piece)]
+            self.left -= len(piece)
+            if self.left == 0:
+                self.crlf = True
+        if self.eof and not self.ended:
+            raise BadReply("the connection closed early")
+
+    def _events(self):
+        if self.json:  # an error (FastFlowLM 1.0.9 sends some as JSON with HTTP 200 or 500)
+            if len(self.body) > self.MAX_JSON:
+                raise BadReply("bad answer from the server (too long)")
+            if not self.ended:
+                return []
+            message = error_text(_loads(bytes(self.body)))
+            status = "" if self.status == 200 else f"HTTP {self.status}: "
+            return [("error", status + (message or "no answer"))]
+        events, lines = [], []
+        if self.body.find(b"\n", self.line_scan) >= 0:  # only new bytes are searched
+            *lines, self.body = self.body.split(b"\n")
+        self.line_scan = len(self.body)
+        if self.ended and self.body:  # a last line without its newline
+            lines.append(self.body)
+            self.body = bytearray()
+        if len(self.body) > self.MAX_LINE:
+            raise BadReply("bad answer from the server (line too long)")
+        for line in lines:
+            line = line.strip()
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                return events + [("done", None)]
+            chunk = _loads(bytes(data))
+            if not isinstance(chunk, dict):
+                continue
+            if chunk.get("error"):
+                return events + [("error", error_text(chunk))]
+            events.append(("chunk", chunk))
+        if self.ended:
+            events.append(("done", None))
+        return events
 
 
 class Stream:
@@ -698,9 +1005,7 @@ class Stream:
 
     poll() waits for the next token or the next animation frame, whichever comes first (with no
     animation due, recv() just waits), so a token costs one wake-up and nothing is buffered out
-    of sight. The server is local: no proxy
-    from the environment is ever used. Handles what the proxy and FastFlowLM send: a chunked
-    event stream, or a JSON error with a Content-Length.
+    of sight. The server is local: no proxy from the environment is ever used.
     """
 
     IDLE = 600  # seconds without a byte before giving up, as the old urllib timeout did
@@ -711,6 +1016,7 @@ class Stream:
             raise ValueError(f"not an http:// URL: {url}")
         port = parts.port or 80
         data = json.dumps(body).encode()
+        self.reply = Reply()
         self.sock = socket.create_connection((parts.hostname, port), timeout=10)
         self.sock.settimeout(self.IDLE)
         self.poll = select.poll()
@@ -720,15 +1026,6 @@ class Stream:
             f"Content-Type: application/json\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n"
             .encode() + data)
         self.last = time.monotonic()
-        self.raw = b""  # bytes not decoded yet
-        self.status = None
-        self.chunked = False
-        self.length = None  # Content-Length, when not chunked
-        self.left = 0  # bytes left in the current chunk
-        self.crlf = False  # the CRLF after a chunk is still to come
-        self.body = b""  # decoded body not parsed yet
-        self.json = False
-        self.eof = False
 
     def close(self):
         """Closing the connection is what tells the server to stop generating."""
@@ -738,96 +1035,14 @@ class Stream:
             pass
 
     def read(self):
-        """Read what has arrived (waiting for it if nothing has); returns [(kind, value)] with kind
-        chunk, error or done."""
+        """Read what has arrived (waiting for it if nothing has); returns Reply.feed's events."""
         data = self.sock.recv(65536)
         self.last = time.monotonic()
-        if not data:
-            self.eof = True
-        self.raw += data
-        if self.status is None:
-            head, sep, rest = self.raw.partition(b"\r\n\r\n")
-            if not sep:
-                return [("error", "the connection closed early")] if self.eof else []
-            self.raw = rest
-            lines = head.decode("latin-1").split("\r\n")
-            try:
-                self.status = int(lines[0].split()[1])
-            except (IndexError, ValueError):
-                return [("error", "not an HTTP answer")]
-            headers = {}
-            for line in lines[1:]:
-                key, _, value = line.partition(":")
-                headers[key.strip().lower()] = value.strip()
-            self.chunked = "chunked" in headers.get("transfer-encoding", "").lower()
-            length = headers.get("content-length", "")
-            self.length = int(length) if length.isdigit() else None
-            self.json = "json" in headers.get("content-type", "") or self.status != 200
-        self._decode()
-        return self._events()
+        return self.reply.feed(data)
 
-    def _decode(self):
-        if not self.chunked:
-            self.body += self.raw
-            self.raw = b""
-            if self.length is not None and len(self.body) >= self.length:
-                self.eof = True
-            return
-        while self.raw:
-            if self.crlf:
-                if len(self.raw) < 2:
-                    return
-                self.raw, self.crlf = self.raw[2:], False
-            if self.left == 0:
-                line, sep, rest = self.raw.partition(b"\r\n")
-                if not sep:
-                    return
-                try:
-                    size = int(line.split(b";")[0], 16)
-                except ValueError:
-                    self.eof = True
-                    return
-                self.raw = rest
-                if size == 0:
-                    self.eof = True
-                    return
-                self.left = size
-            piece = self.raw[:self.left]
-            self.body += piece
-            self.raw = self.raw[len(piece):]
-            self.left -= len(piece)
-            if self.left == 0:
-                self.crlf = True
 
-    def _events(self):
-        if self.json:  # an error (FastFlowLM 1.0.9 sends some as JSON with HTTP 200 or 500)
-            if not self.eof:
-                return []
-            try:
-                message = error_text(json.loads(self.body))
-            except ValueError:
-                message = None
-            status = "" if self.status == 200 else f"HTTP {self.status}: "
-            return [("error", status + (message or "no answer"))]
-        events = []
-        *lines, self.body = self.body.split(b"\n")
-        for line in lines:
-            line = line.strip()
-            if not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if data == b"[DONE]":
-                return events + [("done", None)]
-            try:
-                chunk = json.loads(data)
-            except ValueError:
-                continue
-            if isinstance(chunk, dict) and chunk.get("error"):
-                return events + [("error", error_text(chunk))]
-            events.append(("chunk", chunk))
-        if self.eof:
-            events.append(("done", None))
-        return events
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def ask(view, url, model, messages, think):
@@ -839,8 +1054,8 @@ def ask(view, url, model, messages, think):
         "chat_template_kwargs": {"enable_thinking": bool(think)},
     }
     answer, usage, outcome, stream = [], None, "ok", None
-    view.begin(f"{model} ›")
     try:
+        view.begin(f"{clean(model)} ›")
         stream = Stream(url, body)
         finished = False
         while not finished:
@@ -857,14 +1072,18 @@ def ask(view, url, model, messages, think):
             now = time.monotonic()
             for kind, value in stream.read():  # everything that has arrived goes out in one write
                 if kind == "chunk":
-                    usage = value.get("usage") or usage
-                    for choice in value.get("choices") or []:
-                        delta = choice.get("delta") or {}
+                    if isinstance(value.get("usage"), dict):
+                        usage = value["usage"]
+                    choices = value.get("choices")
+                    for choice in choices if isinstance(choices, list) else ():
+                        delta = choice.get("delta") if isinstance(choice, dict) else None
+                        if not isinstance(delta, dict):
+                            continue
                         thought, text = delta.get("reasoning_content"), delta.get("content")
-                        if thought:
+                        if isinstance(thought, str) and thought:
                             view.waiting = None
                             view.feed(clean(thought), "think", now)
-                        if text:
+                        if isinstance(text, str) and text:
                             if view.style == "think":
                                 view.newline()
                             view.waiting = None
@@ -879,12 +1098,12 @@ def ask(view, url, model, messages, think):
                     break
             view.flush(now)
     except KeyboardInterrupt:
-        # The terminal echoed ^C where the cursor was, so the row is redrawn from column 0
-        # rather than recoloured in place.
-        view.dirty = view.eager
+        # With the echo off (stdin is the terminal) Ctrl+C prints nothing. Otherwise the terminal
+        # echoed ^C where the cursor was, so the row is redrawn from column 0.
+        view.dirty = view.eager and view.term.keys is None
         outcome = "stopped"
-    except (OSError, ValueError) as error:
-        outcome = str(error) or type(error).__name__
+    except Exception as error:  # whatever the server sends, the chat stays up
+        outcome = clean(str(error))[:300] or type(error).__name__
     finally:
         if stream is not None:
             stream.close()
@@ -902,21 +1121,43 @@ def prompt_text(pal, use_readline):
     return f"{inv(pal.sgr['you'])}you{inv(pal.sgr['accent'])} ›{inv(RESET if pal.ansi else '')} "
 
 
+def _quit(signum, frame):
+    sys.exit(128 + signum)  # unwinds through the finally blocks that restore the terminal
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     args = [a for a in argv if not a.startswith("--")]
     url, model, think = args[0], args[1], args[2] == "1"
-    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
-    term = Term(sys.stdout, os.environ, anim=anim_wanted(os.environ, argv))
+    for name in ("SIGTERM", "SIGHUP", "SIGQUIT"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _quit)
+    keys = sys.stdin.fileno() if sys.stdin.isatty() and sys.stdout.isatty() else None
+    term = Term(sys.stdout, os.environ, anim=anim_wanted(os.environ, argv), keys=keys)
+    try:
+        chat(term, url, model, think)
+    finally:
+        # Last resort, whatever happened: typed keys echo again, the cursor shows, colours reset.
+        term.loud()
+        if term.ansi:
+            try:
+                sys.stdout.write("\033[?25h\033[0m")
+                sys.stdout.flush()
+            except (OSError, ValueError):
+                pass
+
+
+def chat(term, url, model, think):
     stamp = theme_stamp()
     pal = Palette(term, read_theme() if term.color else {})
     view = View(term, pal)
     use_readline = readline is not None and sys.stdin.isatty() and sys.stdout.isatty()
+    model_shown = clean(model)
 
     # FastFlowLM's flash models (gemma4e-flash:e2b, ...) refuse any request with an earlier answer
     # in it, so each message goes on its own.
     single_turn = model.split(":")[0].endswith("-flash")
-    view.line((model, "label"), (" on the AMD NPU  ", "text"),
+    view.line((model_shown, "label"), (" on the AMD NPU  ", "text"),
               ("(paste text to summarize, /reset, /exit, Ctrl+C stops an answer)", "muted"))
     if single_turn:
         view.line(("A flash model: each message is answered on its own, without the earlier ones.", "muted"))
@@ -948,15 +1189,18 @@ def main(argv=None):
         answer, usage, outcome = ask(view, url, model, messages, think)
         if outcome == "stopped":
             view.line(("(stopped)", "muted"))
-        elif outcome != "ok":
+            messages.append({"role": "assistant", "content": answer})
+            continue
+        if outcome != "ok":
             view.line((f"request failed: {outcome}", "error"))
             messages.pop()
-            view.line()
             continue
         messages.append({"role": "assistant", "content": answer})
-        if usage and usage.get("decoding_speed_tps"):
-            view.line((f"{usage['decoding_speed_tps']:.1f} tok/s · {usage.get('completion_tokens', '?')} tokens",
-                       "muted"))
+        speed = usage.get("decoding_speed_tps") if usage else None
+        if _number(speed) and speed > 0:
+            tokens = usage.get("completion_tokens")
+            tokens = tokens if isinstance(tokens, int) and not isinstance(tokens, bool) else "?"
+            view.line((f"{speed:.1f} tok/s · {tokens} tokens", "muted"))
         view.line()
 
 
