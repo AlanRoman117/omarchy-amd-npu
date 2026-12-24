@@ -80,6 +80,9 @@ Follow-up tests:
 - [ ] Don't record our own endpoint as the "original" `[whisper]` (old installs hold `mode local` plus our endpoint).
 - [x] Retake the README screenshots in Jade Horse (done 2026-12-24; the two model shots stay Osaka Jade, still accurate).
 - [ ] Card meeting UI (the state file stays idle; use `meeting_state`): only if a user asks.
+- [ ] Trim long silence at the start and end of a dictation in the proxy before Whisper sees it. A 32 s
+      hold-to-talk with ~15 s of quiet came back as `*Made to the end*` x3 (Whisper fills a mostly non-speech
+      30 s window with sound tags); the same card read in 17 s was perfect. Never clip quiet speech; saves NPU time too.
 
 ## Meeting guard (2026-12-24)
 - [x] Live test with the owner (checklist kept in the lab, `voxtype13/meeting-guard/LIVE-TEST.md`) and the Fable review gates (2026-12-24: all steps passed, kills in 47-54 ms).
