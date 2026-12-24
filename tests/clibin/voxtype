@@ -1,0 +1,3 @@
+#!/bin/sh
+# Test stand-in for the Voxtype CLI: answers nothing (the guard-effective check reads "unknown").
+exit 1

@@ -1,0 +1,158 @@
+#!/bin/bash
+# bin/amd-npu's meeting-guard wiring, in a sandbox: temp HOME, XDG_CONFIG_HOME and XDG_RUNTIME_DIR,
+# and stand-ins first in PATH (tests/fakebin: systemctl, notify-send; tests/clibin: curl, flm,
+# voxtype, bwrap, sudo, pacman, hyprctl, omarchy-shell). No real unit, port, server or Voxtype is
+# touched; the only real things read are /proc/net/tcp, ps and the journal (npu_health, last dictation).
+# Run: bash tests/test_cli_meeting.sh
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(dirname "$HERE")
+CLI=$ROOT/bin/amd-npu
+T=$(mktemp -d)
+trap '[[ -n ${KEEP:-} ]] && echo "kept $T" || rm -rf "$T"' EXIT
+export HOME=$T/home XDG_CONFIG_HOME=$T/config XDG_RUNTIME_DIR=$T/run FAKE_LOG=$T/calls.log
+export PATH=$HERE/clibin:$HERE/fakebin:/usr/bin
+unset FAKE_ACTIVE FAKE_SYSTEMCTL_RC VOXTYPE_REMOTE_ENDPOINT
+mkdir -p "$HOME/.local/share/amd-npu" "$XDG_CONFIG_HOME/systemd/user" "$XDG_CONFIG_HOME/voxtype" "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+pass=0 fail=0
+ok() { pass=$((pass + 1)); printf '  ok   %s\n' "$1"; }
+no() { fail=$((fail + 1)); printf '  FAIL %s\n' "$1"; [[ -n ${2-} ]] && printf '%s\n' "$2" | sed 's/^/       /' | head -20; }
+check() { local name=$1; shift; if "$@"; then ok "$name"; else no "$name"; fi; }
+
+install_all() {
+  local u
+  for u in amd-npu.service amd-npu-proxy.service amd-npu-proxy.socket amd-npu-meeting-guard.path amd-npu-meeting-guard.service; do
+    cp "$ROOT/systemd/$u" "$XDG_CONFIG_HOME/systemd/user/$u"
+  done
+  cp "$ROOT/lib/proxy.py" "$ROOT/lib/dictation-guard.py" "$ROOT/lib/meeting-guard.py" "$HOME/.local/share/amd-npu/"
+}
+config() {  # config <top-level lines> <meeting lines>
+  cat >"$XDG_CONFIG_HOME/voxtype/config.toml" <<TOML
+$1
+[whisper]
+mode = "remote"
+remote_endpoint = "http://127.0.0.1:52625"
+remote_model = "whisper-v3:turbo"
+
+[output]
+pre_recording_command = "python3 $HOME/.local/share/amd-npu/dictation-guard.py"
+
+[meeting]
+$2
+TOML
+}
+json() { "$CLI" status --json 2>/dev/null; }
+status_text() { "$CLI" status 2>&1 | sed 's/\x1b\[[0-9;]*m//g'; }
+
+echo "syntax"
+check "bash -n bin/amd-npu" bash -n "$CLI"
+
+echo "install_stale"
+install_all
+config "" "enabled = false"
+check "fresh copies are not stale" [ "$(json | jq -r .stale)" = false ]
+echo "# changed" >>"$HOME/.local/share/amd-npu/meeting-guard.py"
+check "an outdated meeting-guard.py is stale" [ "$(json | jq -r .stale)" = true ]
+install_all; rm "$XDG_CONFIG_HOME/systemd/user/amd-npu-meeting-guard.path"
+check "a missing path unit is stale (upgrade from 0.15)" [ "$(json | jq -r .stale)" = true ]
+install_all; echo "# changed" >>"$XDG_CONFIG_HOME/systemd/user/amd-npu-meeting-guard.service"
+check "an outdated guard service is stale" [ "$(json | jq -r .stale)" = true ]
+install_all
+
+echo "status --json meetingGuard"
+check "meetings off: null" [ "$(json | jq -c .meetingGuard)" = null ]
+config "" "enabled = true"
+export FAKE_ACTIVE="amd-npu-meeting-guard.path=active"
+check "meetings on, path unit active: active" [ "$(json | jq -r .meetingGuard)" = active ]
+export FAKE_ACTIVE=""
+check "meetings on, path unit inactive: off" [ "$(json | jq -r .meetingGuard)" = off ]
+config 'state_file = "disabled"' "enabled = true"
+check "state_file disabled: blind" [ "$(json | jq -r .meetingGuard)" = blind ]
+config 'state_file = "Off"' "enabled = true"
+check "state_file Off: blind" [ "$(json | jq -r .meetingGuard)" = blind ]
+config 'state_file = false' "enabled = true"
+check "state_file = false: blind" [ "$(json | jq -r .meetingGuard)" = blind ]
+config 'state_file = "/run/user/x/state"' "enabled = true"
+check "state_file path: not blind" [ "$(json | jq -r .meetingGuard)" = off ]
+export FAKE_ACTIVE="amd-npu-proxy.service=active amd-npu-proxy.socket=active amd-npu.service=active amd-npu-meeting-guard.path=active"
+j=$(json)
+check "one is-active call still fills proxy, portHeld and service" [ "$(jq -r '[.proxy, .portHeld, .service] | join(" ")' <<<"$j")" = "active true active" ]
+: >"$FAKE_LOG"; json >/dev/null
+check "status --json calls is-active once" [ "$(grep -c 'is-active' "$FAKE_LOG")" = 1 ]
+
+echo "status text"
+config 'state_file = "disabled"' $'enabled = true\nchunk_duration_secs = 10'
+out=$(status_text)
+check "guard on line" grep -q "Meeting guard on (amd-npu-meeting-guard.path)" <<<"$out"
+check "new meeting wording (covers start, residual risks)" grep -q "The meeting guard covers their start.*Not covered: the port lost in the middle of a meeting" <<<"$out"
+check "old wording gone" bash -c '! grep -q "the dictation guard doesn.t run for them" <<<"$1"' _ "$out"
+check "state_file warning" grep -q "state_file is disabled, so it writes no meeting_state" <<<"$out"
+check "chunk warning" grep -q "chunk_duration_secs is 10" <<<"$out"
+config "" $'enabled = true\nchunk_duration_secs = 15'
+check "no chunk warning at 15" bash -c '! grep -q "chunk_duration_secs is" <<<"$1"' _ "$(status_text)"
+config "" $'enabled = true\nchunk_duration_secs = "x[$(touch '"$T"'/pwned)]"'
+out=$(status_text)
+check "a hostile chunk value never reaches arithmetic" [ ! -e "$T/pwned" ]
+check "and gives no chunk warning" bash -c '! grep -q "chunk_duration_secs is" <<<"$1"' _ "$out"
+config "" $'enabled = true\nchunk_duration_secs = 5'
+check "the minimum (5) warns" grep -q "chunk_duration_secs is 5:" <<<"$(status_text)"
+export FAKE_ACTIVE=""
+config "" "enabled = true"
+out=$(status_text); rc=$("$CLI" status >/dev/null 2>&1; echo $?)
+check "meetings on and guard not running: red" grep -q "Meeting guard not running (amd-npu-meeting-guard.path inactive): run 'amd-npu enable'" <<<"$out"
+check "and status fails" [ "$rc" != 0 ]
+config "" "enabled = false"
+check "meetings off and guard not running: a note" grep -q "Voxtype's meetings are off, so nothing is exposed" <<<"$(status_text)"
+export FAKE_ACTIVE="amd-npu-meeting-guard.path=active amd-npu-meeting-guard.service=failed"
+check "a failed guard run is red" grep -q "The meeting guard failed on its last run" <<<"$(status_text)"
+export FAKE_ACTIVE="amd-npu-meeting-guard.path=active"
+
+echo "last action (stamp file)"
+config "" "enabled = true"
+S=$XDG_RUNTIME_DIR/amd-npu-meeting-guard
+now=$(date +%s)
+echo "$now stopped other 3f2a-11 $now" >"$S"
+check "stopped: shown with the discard command" grep -q "the meeting guard stopped a Voxtype meeting (another account held port 52625). Delete the leftover: voxtype meeting recover --discard 3f2a-11 (not --finish" <<<"$(status_text)"
+echo "$now failed none - $now" >"$S"
+check "failed: red" grep -q "the meeting guard couldn't stop a Voxtype meeting (nothing held port 52625 for this account)" <<<"$(status_text)"
+echo "$((now - 7200)) stopped other - $now" >"$S"
+check "older than an hour: not shown" bash -c '! grep -q "meeting guard stopped" <<<"$1"' _ "$(status_text)"
+echo "x[\$(touch $T/pwned2)] stopped other - 1" >"$S"
+out=$(status_text)
+check "garbage stamp: ignored, nothing run" bash -c '[ ! -e "$1" ] && ! grep -q "meeting guard stopped" <<<"$2"' _ "$T/pwned2" "$out"
+echo "$now stopped other \$(id) $now" >"$S"
+check "hostile meeting id: ignored" bash -c '! grep -q "meeting guard stopped" <<<"$1"' _ "$(status_text)"
+rm "$S"; echo "$now stopped other abc $now" >"$T/real-stamp"; ln -s "$T/real-stamp" "$S"
+check "symlinked stamp: ignored" bash -c '! grep -q "meeting guard stopped" <<<"$1"' _ "$(status_text)"
+rm -f "$S"
+
+echo "meeting_guard_on (enable)"
+: >"$FAKE_LOG"
+out=$(bash -c 'source <(sed "/^case \${1:-help} in/,\$d" "$1"); ROOT=$2; meeting_guard_on' _ "$CLI" "$ROOT" 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
+calls=$(cat "$FAKE_LOG")
+check "enables, restarts the path unit, runs the guard once" bash -c 'grep -qx "systemctl --user enable amd-npu-meeting-guard.path" <<<"$1" && grep -qx "systemctl --user restart amd-npu-meeting-guard.path" <<<"$1" && grep -qx "systemctl --user start amd-npu-meeting-guard.service" <<<"$1"' _ "$calls"
+check "in that order" bash -c '[ "$(grep -n "" <<<"$1" | grep -E "enable|restart|start amd" | cut -d: -f1 | tr "\n" " ")" = "1 2 3 " ]' _ "$calls"
+check "says so" grep -q "Meeting guard watching Voxtype's meetings" <<<"$out"
+check "enable never restarts the socket" bash -c '! grep -nE "restart.*PROXY_SOCKET|restart \"\\\$PROXY_SOCKET" "$1"' _ "$CLI"
+
+echo "disable"
+install_all; config "" "enabled = true"
+: >"$FAKE_LOG"
+"$CLI" disable </dev/null >"$T/disable.out" 2>&1
+calls=$(cat "$FAKE_LOG")
+check "disable stops and disables both guard units" grep -qx "systemctl --user disable --now amd-npu-meeting-guard.path amd-npu-meeting-guard.service" <<<"$calls"
+check "before the socket goes" bash -c '[ "$(grep -n "meeting-guard.path" <<<"$1" | head -1 | cut -d: -f1)" -lt "$(grep -n "amd-npu-proxy.socket" <<<"$1" | head -1 | cut -d: -f1)" ]' _ "$calls"
+
+echo "remove"
+install_all; config "" "enabled = true"
+echo "$now stopped other abc $now" >"$XDG_RUNTIME_DIR/amd-npu-meeting-guard"
+touch "$XDG_CONFIG_HOME/systemd/user/amd-npu-meeting-guard.path.bak.1"
+"$CLI" remove </dev/null >"$T/remove.out" 2>&1
+check "remove deletes the guard units, backups, script and stamp" bash -c '! ls "$1"/amd-npu-meeting-guard* "$2"/meeting-guard.py "$3" 2>/dev/null | grep -q .' _ \
+  "$XDG_CONFIG_HOME/systemd/user" "$HOME/.local/share/amd-npu" "$XDG_RUNTIME_DIR/amd-npu-meeting-guard"
+check "remove never ran sudo for real" bash -c '! grep -q "Packages and memlock setting removed" "$1"' _ "$T/remove.out"
+
+echo
+echo "$pass passed, $fail failed"
+((fail == 0))

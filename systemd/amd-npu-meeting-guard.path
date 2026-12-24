@@ -1,0 +1,16 @@
+[Unit]
+Description=Watch Voxtype's meeting state for the AMD NPU meeting guard
+Documentation=https://github.com/AlanRoman117/omarchy-amd-npu
+# Voxtype writes meeting_state as a meeting starts, pauses, resumes, finishes and ends, and sends
+# no audio for the first chunk (30 s by default). The guard checks port 52625 at each write and
+# stops the meeting if the port isn't this account's. inotify only: nothing runs between writes.
+
+[Path]
+# PathChanged (IN_CLOSE_WRITE, plus create, rename and delete), not PathModified: Voxtype writes
+# this file in place (truncate, write, close), and IN_MODIFY would fire at the truncate, when the
+# file is still empty. systemd watches the parent folders until %t/voxtype exists.
+PathChanged=%t/voxtype/meeting_state
+Unit=amd-npu-meeting-guard.service
+
+[Install]
+WantedBy=paths.target

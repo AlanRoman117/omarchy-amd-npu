@@ -1,0 +1,4 @@
+#!/bin/sh
+# Test stand-in: no server answers (never reaches the real port 52625).
+printf '000'
+exit 7

@@ -1,0 +1,781 @@
+#!/usr/bin/env python3
+"""Tests for lib/meeting-guard.py. Standard library only. Nothing here reads the real port table,
+signals a process it didn't start, or calls the real systemctl or notify-send.
+
+Run: python3 -I tests/test_meeting_guard.py        (add -v for names)
+     MG_SYSTEMD=1 python3 -I tests/test_meeting_guard.py SystemdPath -v
+The SystemdPath tests (opt-in) start a transient path unit + service in your user manager, named
+amd-npu-mg-test-<pid>, watching a temp dir under $XDG_RUNTIME_DIR, sandboxed like the real service,
+and remove them afterwards. They measure write -> kill decision through the real systemd path.
+
+Safety interlocks (tests/guard_harness.py): os.kill refuses every PID except the stub daemons this
+file starts, only those stubs can look like a Voxtype daemon (so the guard's /proc scan can't pick
+the real one), the unit the guard kills is renamed to one that doesn't exist, and tests/fakebin
+(fake systemctl and notify-send) comes first in PATH.
+"""
+
+import contextlib
+import importlib.util
+import io
+import os
+import random
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import guard_harness  # noqa: E402
+
+GUARD_PATH = os.path.join(ROOT, "lib", "meeting-guard.py")
+FAKEBIN = os.path.join(HERE, "fakebin")
+STUB = os.path.join(HERE, "stub_daemon.py")
+UID = os.getuid()
+OURS = 'mode = "remote"\nremote_endpoint = "http://127.0.0.1:52625"\n'
+
+
+def load_dictation_guard():
+    spec = importlib.util.spec_from_file_location("dictation_guard", os.path.join(ROOT, "lib", "dictation-guard.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def tcp_line(addr, state, uid, n=0):
+    return f"  {n:3d}: {addr} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000 {uid:5d}        0 {9000 + n} 1 0000000000000000 100 0 0 10 0\n"
+
+
+HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+HEADER6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+LOOP = "0100007F:CD91"   # 127.0.0.1:52625
+ANY6 = "0" * 32 + ":CD91"  # [::]:52625
+
+
+class Env:
+    """Temp XDG dirs, fake PATH, the guard module with interlocks, and stub daemons."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="mg-test-")
+        self.runtime = os.path.join(self.tmp, "run")
+        self.vdir = os.path.join(self.runtime, "voxtype")
+        self.cfg_home = os.path.join(self.tmp, "config")
+        os.makedirs(self.vdir)
+        os.makedirs(os.path.join(self.cfg_home, "voxtype"))
+        self.tcp = os.path.join(self.tmp, "tcp")
+        self.tcp6 = os.path.join(self.tmp, "tcp6")
+        self.log = os.path.join(self.tmp, "calls.log")
+        self.set_owner("none")
+        self.env_patch = {"XDG_RUNTIME_DIR": self.runtime, "XDG_CONFIG_HOME": self.cfg_home,
+                          "PATH": FAKEBIN + ":" + os.environ.get("PATH", "/usr/bin"), "FAKE_LOG": self.log,
+                          "FAKE_SYSTEMCTL_RC": None, "FAKE_SHOW": None, "VOXTYPE_REMOTE_ENDPOINT": None}
+        self.old_env = {k: os.environ.get(k) for k in self.env_patch}
+        for k, v in self.env_patch.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.stubs = []
+        self.allowed = set()
+        self.guard = guard_harness.load(GUARD_PATH)
+        guard_harness.interlock(self.guard, self.allowed, (self.tcp, self.tcp6))
+        self.vbin = os.path.join(self.tmp, "vbin")
+        os.makedirs(self.vbin)
+        os.symlink(os.path.realpath(sys.executable), os.path.join(self.vbin, "voxtype"))
+        self.err = io.StringIO()
+
+    def tearDown(self):
+        os.kill = guard_harness.REAL_KILL
+        for p in self.stubs:
+            if p.poll() is None:
+                os.kill(p.pid, 9)  # our own stub
+            p.wait()
+            for pipe in (p.stdin, p.stdout):
+                if pipe:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+        for k, v in self.old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # --- inputs
+    def set_owner(self, owner, extra=""):
+        lines = {"own": tcp_line(LOOP, "0A", UID), "other": tcp_line(LOOP, "0A", 1001), "none": "",
+                 "both": tcp_line(LOOP, "0A", UID) + tcp_line(ANY6, "0A", 1001, 1)}[owner]
+        with open(self.tcp, "w") as f:
+            f.write(HEADER + (lines if owner != "both" else lines.splitlines(True)[0]) + extra)
+        with open(self.tcp6, "w") as f:
+            f.write(HEADER6 + (lines.splitlines(True)[1] if owner == "both" else ""))
+
+    def write_state(self, data):
+        with open(os.path.join(self.vdir, "meeting_state"), "wb") as f:
+            f.write(data)
+
+    def write_config(self, whisper_body, extra=""):
+        with open(os.path.join(self.cfg_home, "voxtype", "config.toml"), "w") as f:
+            f.write(f"{extra}[whisper]\n{whisper_body}\n[meeting]\nenabled = true\n")
+
+    def start_stub(self, *args, pidfile=True, allow=True):
+        argv = [os.path.join(self.vbin, "voxtype"), "-I", STUB, "daemon", *args]
+        if not pidfile:
+            argv.append("--no-pidfile")
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                             env=dict(os.environ))
+        assert p.stdout.readline().strip() == "ready"
+        self.stubs.append(p)
+        if allow:
+            self.allow(p.pid)
+        return p
+
+    def allow(self, pid):
+        self.allowed.add(pid)
+
+    def calls(self):
+        try:
+            with open(self.log) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def run_main(self):
+        with contextlib.redirect_stderr(self.err):
+            return self.guard.main()
+
+
+class Decisions(Env, unittest.TestCase):
+    """Every combination of meeting state, points-here and port owner."""
+
+    STATES = [
+        ("missing", None, "missing"),
+        ("idle", b"idle", "idle"),
+        ("recording", b"recording\n3f2a-11", "active"),
+        ("recording no id", b"recording", "active"),
+        ("paused", b"paused\n3f2a-11", "active"),
+        ("finalizing", b"finalizing\n3f2a-11", "active"),
+        ("upper case", b"RECORDING\n3f2a", "active"),
+        ("empty", b"", "unknown"),
+        ("garbage", b"\x00\xff\xfe garbage", "unknown"),
+        ("unknown word", b"stopped\n3f2a", "unknown"),
+        ("json", b'{"state": "recording"}', "unknown"),
+        ("too long", b"recording\n" + b"x" * 5000, "unknown"),
+        ("not utf-8", b"recording\xff\n", "unknown"),
+        ("a directory", "dir", "unknown"),
+        ("a fifo (must not hang)", "fifo", "unknown"),
+    ]
+
+    def put(self, data):
+        path = os.path.join(self.vdir, "meeting_state")
+        if data is None:
+            return
+        if data == "dir":
+            os.mkdir(path)
+        elif data == "fifo":
+            os.mkfifo(path)
+        else:
+            self.write_state(data)
+
+    def test_read_state_kinds(self):
+        for name, data, kind in self.STATES:
+            with self.subTest(name):
+                shutil.rmtree(self.vdir)
+                os.makedirs(self.vdir)
+                self.put(data)
+                got = self.guard.read_state(os.path.join(self.vdir, "meeting_state"))
+                self.assertEqual(got[0], kind)
+
+    def test_matrix(self):
+        n = 0
+        for name, data, kind in self.STATES:
+            for points in ("yes", "no", "unknown"):
+                for owner in ("own", "other", "none"):
+                    with self.subTest(state=name, points=points, owner=owner):
+                        shutil.rmtree(self.vdir)
+                        os.makedirs(self.vdir)
+                        self.put(data)
+                        self.guard.port_owner = lambda o=owner: o
+                        self.guard.points_here = lambda pids, start, p=points: p
+                        self.guard.find_daemon = lambda: ([], None)
+                        d = self.guard.evaluate()
+                        want = kind in ("active", "unknown") and owner != "own" and points != "no"
+                        self.assertEqual(d["kill"], want)
+                        n += 1
+        self.assertEqual(n, len(self.STATES) * 9)
+
+    def test_meeting_id_is_sanitised(self):
+        self.write_state(b"recording\n$(touch /tmp/x); rm -rf ~")
+        self.assertIsNone(self.guard.read_state(os.path.join(self.vdir, "meeting_state"))[2])
+        self.write_state(b"recording\n0193f2a1-7c3e-7d5b-9f00-1a2b3c4d5e6f")
+        self.assertEqual(self.guard.read_state(os.path.join(self.vdir, "meeting_state"))[2],
+                         "0193f2a1-7c3e-7d5b-9f00-1a2b3c4d5e6f")
+
+    def test_fuzz_state_never_raises_and_own_port_never_kills(self):
+        rng = random.Random(1234)
+        self.guard.port_owner = lambda: "own"
+        for _ in range(500):
+            data = bytes(rng.randrange(256) for _ in range(rng.randrange(0, 64)))
+            if rng.random() < 0.3:
+                data = rng.choice([b"recording", b"paused", b"idle", b"finalizing"]) + data
+            self.write_state(data)
+            kind = self.guard.read_state(os.path.join(self.vdir, "meeting_state"))[0]
+            self.assertIn(kind, ("idle", "active", "unknown"))
+            self.assertFalse(self.guard.evaluate()["kill"])
+
+
+class PortOwner(Env, unittest.TestCase):
+    def test_owners(self):
+        for owner, want in (("own", "own"), ("other", "other"), ("none", "none"), ("both", "other")):
+            with self.subTest(owner):
+                self.set_owner(owner)
+                self.assertEqual(self.guard.port_owner(), want)
+
+    def test_ignores_other_ports_states_and_garbage(self):
+        extra = (tcp_line("0100007F:CD92", "0A", 1001, 5)          # 52626
+                 + tcp_line(LOOP, "01", 1001, 6)                    # established, not a listener
+                 + tcp_line("0200007F:CD91", "0A", 1001, 7)         # 127.0.0.2 doesn't get our traffic
+                 + "garbage line\n\n  9: short\n")
+        self.set_owner("own", extra)
+        self.assertEqual(self.guard.port_owner(), "own")
+
+    def test_every_catching_address(self):
+        for addr in ("00000000:CD91", "0" * 32 + ":CD91", "0" * 24 + "01000000:CD91",
+                     "0" * 16 + "FFFF0000" + "0100007F:CD91"):
+            with self.subTest(addr):
+                with open(self.tcp, "w") as f:
+                    f.write(HEADER)
+                with open(self.tcp6, "w") as f:
+                    f.write(HEADER6 + tcp_line(addr, "0A", 1001))
+                self.assertEqual(self.guard.port_owner(), "other")
+
+    def test_unreadable_tables_are_none(self):
+        self.guard.PROC_NET = (os.path.join(self.tmp, "missing"), self.vdir)  # missing file, a directory
+        self.assertEqual(self.guard.port_owner(), "none")
+
+    def test_same_answers_as_the_dictation_guard(self):
+        dg = load_dictation_guard()
+        real_open = open
+
+        def redirected(path, *a, **k):
+            return real_open({"/proc/net/tcp": self.tcp, "/proc/net/tcp6": self.tcp6}.get(path, path), *a, **k)
+        dg.open = redirected  # module global shadows the builtin for dictation-guard only
+        for owner in ("own", "other", "none", "both"):
+            for extra in ("", tcp_line("00000000:CD91", "0A", 1001, 4), tcp_line(LOOP, "01", 1001, 5)):
+                with self.subTest(owner=owner, extra=extra[:20]):
+                    self.set_owner(owner, extra)
+                    self.assertEqual(self.guard.port_owner(), dg.port_owner())
+
+
+class PointsHere(Env, unittest.TestCase):
+    YES = [
+        OURS,
+        'mode = "remote"\nremote_endpoint = "http://127.0.0.1:52625/"',
+        'mode = "remote"\nremote_endpoint = "http://localhost:52625"',
+        'mode = "remote"\nremote_endpoint = "http://LOCALHOST:52625"',
+        'mode = "remote"\nremote_endpoint = "http://[::1]:52625"',
+        'mode = "remote"\nremote_endpoint = "https://127.0.0.1:52625"',
+        'mode = "remote"\nremote_endpoint = "http://127.0.0.1:52625/v1"',
+        'mode = "Remote"\nremote_endpoint = "http://127.0.0.1:52625"',
+        'backend = "remote"\nremote_endpoint = "http://127.0.0.1:52625"',
+    ]
+    NO = [
+        'mode = "local"\nremote_endpoint = "http://127.0.0.1:52625"',
+        "",
+        'mode = "remote"\nremote_endpoint = "http://127.0.0.1:52626"',
+        'mode = "remote"\nremote_endpoint = "http://127.0.0.2:52625"',
+        'mode = "remote"\nremote_endpoint = "https://api.example.com"',
+        'mode = "remote"',
+    ]
+
+    def test_yes(self):
+        for body in self.YES:
+            with self.subTest(body):
+                self.write_config(body)
+                self.assertEqual(self.guard.points_here([], None), "yes")
+
+    def test_no_without_a_daemon(self):
+        for body in self.NO:
+            with self.subTest(body):
+                self.write_config(body)
+                self.assertEqual(self.guard.points_here([], None), "no")
+
+    def test_unknown_config(self):
+        path = os.path.join(self.cfg_home, "voxtype", "config.toml")
+        cases = {"bad toml": "[whisper\nmode = remote", "whisper not a table": "whisper = 3\n",
+                 "mode not a string": "[whisper]\nmode = 1\n", "endpoint not a string": "[whisper]\nmode = \"remote\"\nremote_endpoint = 5\n"}
+        for name, text in cases.items():
+            with self.subTest(name):
+                with open(path, "w") as f:
+                    f.write(text)
+                self.assertEqual(self.guard.points_here([], None), "unknown")
+        os.unlink(path)
+        self.assertEqual(self.guard.points_here([], None), "unknown")  # missing while a meeting runs
+
+    def test_superset_of_the_dictation_guard(self):
+        dg = load_dictation_guard()
+        for body in self.YES + self.NO:
+            with self.subTest(body):
+                self.write_config(body)
+                if dg.voxtype_sends_here():
+                    self.assertEqual(self.guard.points_here([], None), "yes")
+
+    def daemon_no(self, **env_facts):
+        """A "no" config with a live stub daemon started after the config was written."""
+        self.write_config('mode = "local"')
+        time.sleep(0.02)
+        stub = self.start_stub(*env_facts.pop("args", ()))
+        start_ns = os.stat(os.path.join(self.vdir, "pid")).st_mtime_ns
+        return stub, start_ns
+
+    def test_no_with_daemon_started_after_the_config(self):
+        stub, start_ns = self.daemon_no()
+        self.guard.daemon_env = lambda pid: (None, True)
+        self.assertEqual(self.guard.points_here([stub.pid], start_ns), "no")
+
+    def test_unknown_when_config_changed_after_daemon_start(self):
+        stub, start_ns = self.daemon_no()
+        self.guard.daemon_env = lambda pid: (None, True)
+        time.sleep(0.02)
+        self.write_config('mode = "local"')
+        self.assertEqual(self.guard.points_here([stub.pid], start_ns), "unknown")
+        self.assertEqual(self.guard.points_here([stub.pid], None), "unknown")
+
+    def test_unknown_when_daemon_runs_with_another_config(self):
+        stub, start_ns = self.daemon_no(args=("-c", "/elsewhere.toml"))
+        self.guard.daemon_env = lambda pid: (None, True)
+        self.assertEqual(self.guard.points_here([stub.pid], start_ns), "unknown")
+
+    def test_env_override(self):
+        stub, start_ns = self.daemon_no()
+        self.write_config('mode = "remote"\nremote_endpoint = "https://api.example.com"')
+        os.utime(os.path.join(self.vdir, "pid"))  # daemon "started" after this config
+        start_ns = os.stat(os.path.join(self.vdir, "pid")).st_mtime_ns
+        self.guard.daemon_env = lambda pid: ("http://127.0.0.1:52625", True)
+        self.assertEqual(self.guard.points_here([stub.pid], start_ns), "yes")
+        self.guard.daemon_env = lambda pid: (None, False)  # another XDG_CONFIG_HOME
+        self.assertEqual(self.guard.points_here([stub.pid], start_ns), "unknown")
+        self.guard.daemon_env = lambda pid: None  # can't tell
+        self.assertEqual(self.guard.points_here([stub.pid], start_ns), "unknown")
+
+    def test_daemon_env_from_systemd_when_environ_is_unreadable(self):
+        stub, _ = self.daemon_no()
+        self.guard.daemon_environ = lambda pid: None
+        self.guard.in_voxtype_service = lambda pid: False
+        self.assertIsNone(self.guard.daemon_env(stub.pid))  # not a service: can't ask systemd
+        self.guard.in_voxtype_service = lambda pid: True
+        self.assertEqual(self.guard.daemon_env(stub.pid), (None, True))
+        os.environ["FAKE_SHOW"] = "Environment=VOXTYPE_REMOTE_ENDPOINT=http://127.0.0.1:52625\nEnvironmentFiles=\nUnsetEnvironment="
+        self.assertIsNone(self.guard.daemon_env(stub.pid))
+        envfile = os.path.join(self.tmp, "vox.env")
+        with open(envfile, "w") as f:
+            f.write("XDG_CONFIG_HOME=/other\n")
+        os.environ["FAKE_SHOW"] = f"Environment=\nEnvironmentFiles={envfile} (ignore_errors=yes)\nUnsetEnvironment="
+        self.assertIsNone(self.guard.daemon_env(stub.pid))
+        os.environ["FAKE_SHOW"] = f"Environment=\nEnvironmentFiles={envfile}.missing (ignore_errors=yes)\nUnsetEnvironment="
+        self.assertEqual(self.guard.daemon_env(stub.pid), (None, True))
+        os.environ["FAKE_SHOW_RC"] = "1"
+        try:
+            self.assertIsNone(self.guard.daemon_env(stub.pid))
+        finally:
+            os.environ.pop("FAKE_SHOW_RC")
+
+    def test_daemon_environ_readable_directly(self):
+        os.environ["VOXTYPE_REMOTE_ENDPOINT"] = "http://localhost:52625"
+        try:
+            stub = self.start_stub()
+        finally:
+            os.environ.pop("VOXTYPE_REMOTE_ENDPOINT")
+        env = self.guard.daemon_environ(stub.pid)
+        if env is None:
+            self.skipTest("this sandbox can't read a child's /proc/<pid>/environ")
+        self.assertEqual(self.guard.daemon_env(stub.pid), ("http://localhost:52625", True))
+
+
+class Daemon(Env, unittest.TestCase):
+    def test_pid_file(self):
+        stub = self.start_stub()
+        pids, start = self.guard.find_daemon()
+        self.assertEqual(pids, [stub.pid])
+        self.assertIsNotNone(start)
+
+    def test_scan_when_pid_file_missing(self):
+        stub = self.start_stub(pidfile=False)
+        self.assertEqual(self.guard.find_daemon(), ([stub.pid], None))
+
+    def test_scan_needs_daemon_argument(self):
+        p = subprocess.Popen([os.path.join(self.vbin, "voxtype"), "-I", "-c", "import time; time.sleep(30)", "status"])
+        self.stubs.append(p)
+        self.allow(p.pid)
+        time.sleep(0.1)
+        self.assertEqual(self.guard.find_daemon(), ([], None))
+
+    def test_stale_pid_file(self):
+        stub = self.start_stub()
+        stub.kill()
+        stub.wait()
+        self.assertEqual(self.guard.find_daemon(), ([], None))
+
+    def test_pid_file_garbage(self):
+        stub = self.start_stub(pidfile=False)
+        for text in ("", "abc", "-1", "1", "999999999999", "12 34"):
+            with self.subTest(text):
+                with open(os.path.join(self.vdir, "pid"), "w") as f:
+                    f.write(text)
+                self.assertEqual(self.guard.find_daemon()[0], [stub.pid])  # falls back to the scan
+
+    def test_not_voxtype(self):
+        p = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)", "daemon"])
+        self.stubs.append(p)
+        self.allow(p.pid)
+        with open(os.path.join(self.vdir, "pid"), "w") as f:
+            f.write(str(p.pid))
+        time.sleep(0.1)
+        self.assertEqual(self.guard.find_daemon(), ([], None))
+
+
+class Actions(Env, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.write_config(OURS)
+
+    def test_kills_and_notifies(self):
+        stub = self.start_stub()
+        self.write_state(b"recording\n3f2a-11")
+        self.assertEqual(self.run_main(), 0)
+        self.assertIsNotNone(stub.wait(timeout=2))
+        calls = self.calls()
+        self.assertIn("systemctl --user kill --signal=SIGKILL amd-npu-meeting-guard-test-nonexistent.service", calls)
+        self.assertIn("Meeting recording stopped", calls)
+        self.assertIn("voxtype meeting recover --discard 3f2a-11", calls)
+        self.assertIn("Nothing holds port 52625", calls)
+        with open(os.path.join(self.runtime, "amd-npu-meeting-guard")) as f:
+            parts = f.read().split()
+        self.assertEqual(len(parts), 5)
+        self.assertTrue(parts[0].isdigit() and parts[4].isdigit())
+        self.assertEqual(parts[1:4], ["stopped", "none", "3f2a-11"])
+
+    def test_other_account_wording(self):
+        self.set_owner("other")
+        stub = self.start_stub()
+        self.write_state(b"paused\nabc")
+        self.run_main()
+        stub.wait(timeout=2)
+        self.assertIn("Another account on this computer is listening on port 52625", self.calls())
+
+    def test_own_port_does_nothing(self):
+        self.set_owner("own")
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        self.run_main()
+        time.sleep(0.1)
+        self.assertIsNone(stub.poll())
+        self.assertEqual(self.calls(), "")
+
+    def test_not_pointed_here_does_nothing(self):
+        self.write_config('mode = "local"')
+        time.sleep(0.02)
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        self.guard.daemon_env = lambda pid: (None, True)
+        self.run_main()
+        time.sleep(0.1)
+        self.assertIsNone(stub.poll())
+        self.assertNotIn("kill", self.calls())
+
+    def test_rate_limit(self):
+        for i in range(3):
+            stub = self.start_stub()
+            self.write_state(b"recording\nabc")
+            self.run_main()
+            stub.wait(timeout=2)
+        self.assertEqual(self.calls().count("notify-send"), 1)
+        self.assertEqual(self.calls().count("systemctl --user kill"), 3)
+        # a minute later the next one is shown again
+        path = os.path.join(self.runtime, "amd-npu-meeting-guard")
+        with open(path) as f:
+            parts = f.read().split()
+        parts[4] = str(int(parts[4]) - 61)
+        with open(path, "w") as f:
+            f.write(" ".join(parts) + "\n")
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        self.run_main()
+        stub.wait(timeout=2)
+        self.assertEqual(self.calls().count("notify-send"), 2)
+
+    def test_garbage_stamp_still_notifies(self):
+        with open(os.path.join(self.runtime, "amd-npu-meeting-guard"), "w") as f:
+            f.write("x[$(id)] stopped none - 9999999999\n")
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        self.run_main()
+        stub.wait(timeout=2)
+        self.assertEqual(self.calls().count("notify-send"), 1)
+
+    def test_failed_kill_always_notifies(self):
+        stub = self.start_stub(allow=False)  # the interlock refuses the signal: the stub survives
+        self.guard.find_daemon = lambda: ([stub.pid], None)
+        for _ in range(2):
+            self.write_state(b"recording\nabc")
+            self.run_main()
+        self.assertIsNone(stub.poll())
+        self.assertEqual(self.calls().count("Meeting audio at risk"), 2)
+
+    def test_stale_state_without_daemon(self):
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        stub.kill()
+        stub.wait()
+        os.environ["FAKE_SYSTEMCTL_RC"] = "1"  # voxtype.service isn't running either
+        self.run_main()
+        self.assertNotIn("notify-send", self.calls())
+        self.assertFalse(os.path.exists(os.path.join(self.runtime, "amd-npu-meeting-guard")))
+        self.assertIn("left by a stopped daemon", self.err.getvalue())
+
+    def test_stale_finalizing_with_systemd_unit_active(self):
+        # No daemon found in /proc, but systemctl kill succeeded: voxtype.service was running.
+        self.write_state(b"finalizing\nabc")
+        self.run_main()
+        self.assertIn("Meeting recording stopped", self.calls())
+
+    def test_exception_fails_closed(self):
+        stub = self.start_stub()
+        self.write_state(b"idle")
+
+        def boom(path):
+            raise RuntimeError("simulated bug")
+        self.guard.read_state = boom
+        self.run_main()
+        stub.wait(timeout=2)
+        self.assertIn("deciding by the port alone", self.err.getvalue())
+
+    def test_exception_with_own_port_does_nothing(self):
+        self.set_owner("own")
+        stub = self.start_stub()
+
+        def boom(path):
+            raise RuntimeError("simulated bug")
+        self.guard.read_state = boom
+        self.run_main()
+        time.sleep(0.1)
+        self.assertIsNone(stub.poll())
+
+    def test_change_during_the_run_is_checked(self):
+        stub = self.start_stub()
+        self.write_state(b"idle")
+        real = self.guard.read_state
+        calls = []
+
+        def read_then_meeting_starts(path):
+            r = real(path)
+            if not calls:
+                self.write_state(b"recording\nlate")  # lands while the guard runs: systemd won't see it
+            calls.append(r[0])
+            return r
+        self.guard.read_state = read_then_meeting_starts
+        self.run_main()
+        stub.wait(timeout=2)
+        self.assertEqual(calls, ["idle", "active"])
+
+    def test_missing_state_does_nothing(self):
+        stub = self.start_stub()
+        self.run_main()
+        time.sleep(0.1)
+        self.assertIsNone(stub.poll())
+        self.assertEqual(self.calls(), "")
+
+
+def percentile(values, p):
+    values = sorted(values)
+    return values[min(len(values) - 1, int(round(p / 100 * (len(values) - 1))))]
+
+
+class Timing(Env, unittest.TestCase):
+    """Stub daemon writes meeting_state; the guard (a fresh python3 -I, as the service runs it) is
+    started as soon as the write returns. 20 runs, write -> kill decision and write -> stub dead."""
+
+    RUNS = 20
+
+    def test_reaction_time(self):
+        self.write_config(OURS)
+        times = os.path.join(self.tmp, "times")
+        decide, dead = [], []
+        for i in range(self.RUNS):
+            stub = self.start_stub()
+            env = dict(os.environ, MG_ALLOWED_PIDS=str(stub.pid), MG_PROC_NET=f"{self.tcp}:{self.tcp6}",
+                       MG_TIMES=times, MG_GUARD=GUARD_PATH)
+            open(times, "w").close()
+            stub.stdin.write(f"write recording\\nrun-{i}\n")
+            stub.stdin.flush()
+            t_write = int(stub.stdout.readline())
+            g = subprocess.Popen(["/usr/bin/python3", "-I", os.path.join(HERE, "guard_harness.py")], env=env,
+                                 stderr=subprocess.DEVNULL)
+            stub.wait(timeout=3)
+            t_dead = time.monotonic_ns()
+            g.wait(timeout=5)
+            with open(times) as f:
+                t_decide = int(f.read().split()[1])
+            decide.append((t_decide - t_write) / 1e6)
+            dead.append((t_dead - t_write) / 1e6)
+        Timing.result = (decide, dead)
+        sys.stderr.write(f"\n  direct: write -> decision median {statistics.median(decide):.1f} ms, p95 "
+                         f"{percentile(decide, 95):.1f}, max {max(decide):.1f}; write -> stub dead median "
+                         f"{statistics.median(dead):.1f} ms, max {max(dead):.1f} ({self.RUNS} runs)\n")
+        self.assertLess(max(decide), 300)
+
+
+def service_properties(runtime_root):
+    """The [Service] sandbox lines of the real unit, as systemd-run -p arguments."""
+    props = []
+    with open(os.path.join(ROOT, "systemd", "amd-npu-meeting-guard.service")) as f:
+        section = ""
+        for line in f:
+            line = line.strip()
+            if line.startswith("["):
+                section = line
+            elif section == "[Service]" and "=" in line and not line.startswith("#"):
+                key = line.split("=", 1)[0]
+                if key not in ("Type", "ExecStart"):
+                    props += ["-p", line.replace("%t", runtime_root).replace("%h", os.path.expanduser("~"))]
+    return props
+
+
+@unittest.skipUnless(os.environ.get("MG_SYSTEMD") == "1" and shutil.which("systemd-run"),
+                     "opt-in: MG_SYSTEMD=1 (starts transient units in your user manager)")
+class SystemdPath(unittest.TestCase):
+    """The real systemd path unit, sandboxed like amd-npu-meeting-guard.service, on a temp dir."""
+
+    RUNS = 20
+
+    @classmethod
+    def setUpClass(cls):
+        real_rt = os.environ["XDG_RUNTIME_DIR"]
+        cls.d = tempfile.mkdtemp(prefix="amd-npu-mg-test.", dir=real_rt)  # PrivateTmp hides /tmp
+        cls.runtime = os.path.join(cls.d, "run")
+        os.makedirs(cls.runtime)  # but not run/voxtype: the path unit must cope with it missing
+        cls.cfg = os.path.join(cls.d, "config")
+        os.makedirs(os.path.join(cls.cfg, "voxtype"))
+        with open(os.path.join(cls.cfg, "voxtype", "config.toml"), "w") as f:
+            f.write("[whisper]\n" + OURS + "[meeting]\nenabled = true\n")
+        cls.tcp, cls.tcp6 = os.path.join(cls.d, "tcp"), os.path.join(cls.d, "tcp6")
+        cls.allowed, cls.times, cls.log = (os.path.join(cls.d, n) for n in ("allowed", "times", "calls.log"))
+        cls.set_owner("none")
+        cls.vbin = os.path.join(cls.d, "vbin")
+        os.makedirs(cls.vbin)
+        os.symlink(os.path.realpath(sys.executable), os.path.join(cls.vbin, "voxtype"))
+        cls.unit = f"amd-npu-mg-test-{os.getpid()}"
+        env = {"XDG_RUNTIME_DIR": cls.runtime, "XDG_CONFIG_HOME": cls.cfg, "PATH": f"{FAKEBIN}:/usr/bin",
+               "FAKE_LOG": cls.log, "MG_PROC_NET": f"{cls.tcp}:{cls.tcp6}", "MG_ALLOWED_FILE": cls.allowed,
+               "MG_TIMES": cls.times, "MG_GUARD": GUARD_PATH}
+        cmd = ["systemd-run", "--user", "--quiet", f"--unit={cls.unit}",
+               f"--path-property=PathChanged={cls.runtime}/voxtype/meeting_state",
+               "-p", "StartLimitIntervalSec=0", "--service-type=oneshot"]
+        cmd += service_properties(real_rt)
+        for k, v in env.items():
+            cmd += ["-p", f"Environment={k}={v}"]
+        cmd += ["/usr/bin/python3", "-I", os.path.join(HERE, "guard_harness.py")]
+        subprocess.run(cmd, check=True)
+        time.sleep(0.3)
+
+    @classmethod
+    def tearDownClass(cls):
+        subprocess.run(["systemctl", "--user", "stop", f"{cls.unit}.path", f"{cls.unit}.service"],
+                       stderr=subprocess.DEVNULL)
+        subprocess.run(["systemctl", "--user", "reset-failed", f"{cls.unit}.path", f"{cls.unit}.service"],
+                       stderr=subprocess.DEVNULL)
+        shutil.rmtree(cls.d, ignore_errors=True)
+
+    @classmethod
+    def set_owner(cls, owner):
+        with open(cls.tcp, "w") as f:
+            f.write(HEADER + {"own": tcp_line(LOOP, "0A", UID), "other": tcp_line(LOOP, "0A", 1001), "none": ""}[owner])
+        with open(cls.tcp6, "w") as f:
+            f.write(HEADER6)
+
+    def stub(self):
+        env = dict(os.environ, XDG_RUNTIME_DIR=self.runtime, XDG_CONFIG_HOME=self.cfg)
+        p = subprocess.Popen([os.path.join(self.vbin, "voxtype"), "-I", STUB, "daemon"], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True, env=env)
+        self.assertEqual(p.stdout.readline().strip(), "ready")
+        with open(self.allowed, "w") as f:
+            f.write(str(p.pid))
+        self.addCleanup(lambda: (p.poll() is None and guard_harness.REAL_KILL(p.pid, 9), p.wait(),
+                                 p.stdin.close(), p.stdout.close()))
+        return p
+
+    def write(self, p, text):
+        p.stdin.write(f"write {text}\n")
+        p.stdin.flush()
+        return int(p.stdout.readline())
+
+    def wait_idle(self):
+        for _ in range(200):
+            r = subprocess.run(["systemctl", "--user", "is-active", f"{self.unit}.service"], capture_output=True, text=True)
+            if r.stdout.strip() in ("inactive", "failed"):
+                return
+            time.sleep(0.02)
+
+    def path_state(self):
+        return subprocess.run(["systemctl", "--user", "is-active", f"{self.unit}.path"], capture_output=True,
+                              text=True).stdout.strip()
+
+    def test_1_reaction_time(self):
+        self.set_owner("none")
+        decide, dead = [], []
+        for i in range(self.RUNS):
+            p = self.stub()
+            open(self.times, "w").close()
+            t_write = self.write(p, f"recording\\nrun-{i}")
+            p.wait(timeout=3)
+            t_dead = time.monotonic_ns()
+            self.wait_idle()
+            with open(self.times) as f:
+                t_decide = int(f.read().split()[1])
+            decide.append((t_decide - t_write) / 1e6)
+            dead.append((t_dead - t_write) / 1e6)
+            time.sleep(0.1)
+        sys.stderr.write(f"\n  systemd path unit: write -> decision median {statistics.median(decide):.1f} ms, p95 "
+                         f"{percentile(decide, 95):.1f}, max {max(decide):.1f}; write -> stub dead median "
+                         f"{statistics.median(dead):.1f} ms, max {max(dead):.1f} ({self.RUNS} runs)\n")
+        self.assertLess(max(decide), 300)
+        self.assertEqual(self.path_state(), "active")
+
+    def test_2_own_port_and_a_burst(self):
+        self.set_owner("own")
+        p = self.stub()
+        for i in range(15):  # more than the default start limit of 5 in 10 s
+            self.write(p, "paused\\nb" if i % 2 else "recording\\nb")
+            time.sleep(0.12)
+        self.wait_idle()
+        self.assertIsNone(p.poll())
+        self.assertEqual(self.path_state(), "active")
+        self.set_owner("other")
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(self.runtime, "amd-npu-meeting-guard"))  # test 1's notice rate-limits
+        self.write(p, "recording\\nb")
+        p.wait(timeout=3)
+        self.wait_idle()
+        with open(self.log) as f:
+            self.assertIn("Another account", f.read())
+
+    def test_3_rename_and_recreated_folder(self):
+        self.set_owner("none")
+        self.wait_idle()
+        shutil.rmtree(os.path.join(self.runtime, "voxtype"))
+        time.sleep(0.3)
+        p = self.stub()  # recreates run/voxtype
+        state = os.path.join(self.runtime, "voxtype", "meeting_state")
+        with open(state + ".tmp", "w") as f:
+            f.write("recording\nrenamed")
+        os.replace(state + ".tmp", state)
+        p.wait(timeout=3)
+        self.assertEqual(self.path_state(), "active")
+
+
+if __name__ == "__main__":
+    unittest.main()

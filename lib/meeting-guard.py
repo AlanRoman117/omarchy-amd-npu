@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""The meeting guard: stops a Voxtype meeting at once when its audio could reach another account.
+
+Run by amd-npu-meeting-guard.service, which amd-npu-meeting-guard.path starts whenever Voxtype
+writes $XDG_RUNTIME_DIR/voxtype/meeting_state (it does that as a meeting starts, pauses, resumes,
+finishes and ends). Voxtype has no pre-meeting hook, so the dictation guard can't run for meetings,
+and Voxtype sends nothing for the first chunk_duration_secs (30 s by default, 5 s at least): this
+check takes about 50 ms from the write (measured through the path unit, tests/test_meeting_guard.py).
+
+When a meeting is recording, paused or finishing, Voxtype's [whisper] sends to our port, and
+127.0.0.1:52625 isn't held by this account (another account listens there, or nothing does and
+another account could bind it next), it kills the Voxtype daemon with SIGKILL, then sends a critical
+notification. SIGKILL is the only stop that sends nothing: `voxtype meeting stop`, SIGTERM and
+`systemctl stop` all transcribe the buffered audio first (Voxtype 1.3.2 source, src/daemon.rs).
+
+Fails safe. The port check decides; the other two only say whether there's anything to protect:
+  meeting_state  missing or "idle": nothing to do. "recording", "paused", "finalizing": active.
+                 Anything else (unreadable, empty, garbage, too long): unknown, treated as active.
+  [whisper]      sends to 127.0.0.1/localhost/[::1] port 52625: yes. Unreadable or unparseable
+                 config, or a "no" that may not be what the running daemon uses (the file changed
+                 after it started, it runs with -c, its environment may set VOXTYPE_REMOTE_ENDPOINT
+                 or XDG_CONFIG_HOME, or that can't be checked): unknown, treated as yes.
+  port owner     "own": nothing to do. "other" or "none" (also when /proc/net/tcp can't be read):
+                 unsafe. Checked first after the state, so with our port held nothing else runs.
+So parse noise alone never kills (with our port held nothing happens), and an unknown never lets a
+foreign listener get audio. An unexpected exception falls back to "kill unless the port is ours".
+
+Events while this runs are lost by systemd (a path unit stops watching while its service runs), so
+it re-reads meeting_state before exiting and checks again if it changed. A meeting_state left over
+from a killed daemon is harmless: with no live daemon there's nothing to stop, and it only logs
+that (Voxtype resets the file itself on its next start, when it marks the meeting interrupted; the
+guard never writes Voxtype's files). Notifications: at most one a minute, except "couldn't stop".
+
+Stdlib only, no arguments, always exits 0 (the journal has the details).
+"""
+
+import os
+import re
+import signal
+import stat
+import sys
+import time
+import tomllib
+from urllib.parse import urlsplit
+
+PORT = 52625
+# Listeners that would receive 127.0.0.1:<port> traffic: 127.0.0.1, 0.0.0.0, ::, ::1, ::ffff:127.0.0.1
+# (the same set as lib/dictation-guard.py and port_owner in bin/amd-npu).
+ADDRESSES = {a + f":{PORT:04X}" for a in (
+    "0100007F", "00000000", "0" * 32, "0" * 24 + "01000000", "0" * 16 + "FFFF0000" + "0100007F")}
+PROC_NET = ("/proc/net/tcp", "/proc/net/tcp6")
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+ACTIVE = {"recording", "paused", "finalizing"}
+STATE_MAX = 4096
+MEETING_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+UNIT = "voxtype.service"
+NOTIFY_EVERY = 60  # seconds; a failure to stop is always shown
+ROUNDS = 20
+
+
+def log(msg):
+    print(f"amd-npu meeting guard: {msg}", file=sys.stderr, flush=True)
+
+
+def runtime_dir():
+    return os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+
+
+def voxtype_dir():
+    return os.path.join(runtime_dir(), "voxtype")  # Voxtype's Config::runtime_dir()
+
+
+def config_path():
+    home = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(home, "voxtype", "config.toml")
+
+
+# --- meeting_state -----------------------------------------------------------------------------
+
+def read_small(path):
+    """(stat, up to STATE_MAX + 1 bytes) of a regular file. Non-blocking, so a FIFO put in its place
+    can't hang the guard (it reads as an error: unknown)."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise IsADirectoryError(path)  # any OSError: "unknown"
+        return st, os.read(fd, STATE_MAX + 1)
+    finally:
+        os.close(fd)
+
+
+def read_state(path):
+    """(kind, word, meeting_id): kind is "missing", "idle", "active" or "unknown"."""
+    try:
+        raw = read_small(path)[1]
+    except FileNotFoundError:
+        return "missing", "", None
+    except OSError:
+        return "unknown", "", None
+    if len(raw) > STATE_MAX:
+        return "unknown", "", None
+    try:
+        lines = raw.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        return "unknown", "", None
+    word = lines[0].strip().lower() if lines else ""
+    mid = lines[1].strip() if len(lines) > 1 else ""
+    mid = mid if MEETING_ID.match(mid) else None
+    if word in ACTIVE:
+        return "active", word, mid
+    if word == "idle":
+        return "idle", word, None
+    return "unknown", word[:32], mid
+
+
+def snapshot(path):
+    """What meeting_state looks like now, to see whether it changed while we ran."""
+    try:
+        st, data = read_small(path)
+        return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, data)
+    except OSError as e:
+        return ("error", e.errno)
+
+
+# --- port 52625 ------------------------------------------------------------------------------
+
+def port_owner():
+    """"own", "other" or "none", for listeners on the addresses above (same rule as the dictation
+    guard). Unreadable tables count as no listener, so they end up "none", which is unsafe."""
+    own = other = False
+    uid = str(os.getuid())
+    for path in PROC_NET:
+        try:
+            with open(path) as f:
+                next(f, None)
+                for line in f:
+                    fields = line.split()
+                    if len(fields) > 7 and fields[1] in ADDRESSES and fields[3] == "0A":
+                        if fields[7] == uid:
+                            own = True
+                        else:
+                            other = True
+        except (OSError, UnicodeDecodeError):
+            pass
+    return "other" if other else ("own" if own else "none")
+
+
+# --- the Voxtype daemon ----------------------------------------------------------------------
+
+def proc_state(pid):
+    """The state letter from /proc/<pid>/stat (b"" if gone)."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            stat = f.read(4096)
+    except OSError:
+        return b""
+    end = stat.rfind(b")")
+    return stat[end + 2:end + 3] if end > 0 else b""
+
+
+def alive(pid):
+    return proc_state(pid) not in (b"", b"Z", b"X")
+
+
+def proc_alive_voxtype(pid):
+    """True if pid is a live (not zombie) process of this UID named voxtype."""
+    if not alive(pid):
+        return False
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            status = f.read(8192)
+    except (OSError, UnicodeDecodeError):
+        return False
+    fields = {}
+    for line in status.splitlines():
+        key, _, value = line.partition(":")
+        fields[key] = value.split()
+    return fields.get("Name") == ["voxtype"] and fields.get("Uid", [None])[0] == str(os.getuid())
+
+
+def proc_argv(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [a.decode("utf-8", "replace") for a in f.read(65536).split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def find_daemon():
+    """(pids, start_ns): the running daemon's pid from Voxtype's pid file (written at every start,
+    so its mtime is when this daemon started), or, if that is gone, any of this UID's voxtype
+    processes run as `voxtype ... daemon`. start_ns is None when not known."""
+    pidfile = os.path.join(voxtype_dir(), "pid")
+    try:
+        with open(pidfile, "rb") as f:
+            text = f.read(32).decode("ascii").strip()
+        start_ns = os.stat(pidfile).st_mtime_ns
+        pid = int(text) if text.isdigit() else 0
+    except (OSError, UnicodeDecodeError, ValueError):
+        pid, start_ns = 0, None
+    if pid > 1 and proc_alive_voxtype(pid):
+        return [pid], start_ns
+    found = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.isdigit() and int(entry) > 1 and proc_alive_voxtype(int(entry)) and "daemon" in proc_argv(int(entry))[1:]:
+            found.append(int(entry))
+    return found, None
+
+
+def daemon_environ(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            data = f.read(1 << 20)
+    except OSError:
+        return None
+    env = {}
+    for item in data.split(b"\0"):
+        k, sep, v = item.partition(b"=")
+        if sep:
+            env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+    return env
+
+
+def endpoint_is_ours(endpoint):
+    """Any loopback spelling of our port, with or without a path; https too (it would still connect)."""
+    try:
+        u = urlsplit(endpoint.strip())
+        return u.scheme.lower() in ("http", "https") and (u.hostname or "").lower() in LOOPBACK_HOSTS and u.port == PORT
+    except ValueError:
+        return False
+
+
+def daemon_env(pid):
+    """(VOXTYPE_REMOTE_ENDPOINT or None, same XDG_CONFIG_HOME as ours) for the daemon, or None if
+    unknown. In the sandbox of amd-npu-meeting-guard.service /proc/<pid>/environ can't be read
+    (EACCES, tested); a voxtype.service daemon's environment is then the service manager's (which
+    is ours too) plus the unit's own Environment=, EnvironmentFile= and UnsetEnvironment=, asked
+    from systemd. Only runs when the config file says Voxtype doesn't send here."""
+    env = daemon_environ(pid)
+    if env is not None:
+        return env.get("VOXTYPE_REMOTE_ENDPOINT"), env.get("XDG_CONFIG_HOME") == os.environ.get("XDG_CONFIG_HOME")
+    if not in_voxtype_service(pid):
+        return None
+    import subprocess
+    try:
+        out = subprocess.run(["systemctl", "--user", "show", UNIT, "-p", "Environment", "-p", "EnvironmentFiles",
+                              "-p", "UnsetEnvironment"], stdin=subprocess.DEVNULL, capture_output=True,
+                             text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    text = out.stdout
+    for line in out.stdout.splitlines():
+        if line.startswith("EnvironmentFiles=") and line[len("EnvironmentFiles="):].strip():
+            path = line[len("EnvironmentFiles="):].rsplit(" (ignore_errors=", 1)[0].strip()
+            try:
+                with open(path, errors="replace") as f:
+                    text += f.read(1 << 20)
+            except FileNotFoundError:
+                continue  # systemd skips a missing optional file; a required one would fail the unit
+            except OSError:
+                return None
+    if "VOXTYPE_REMOTE_ENDPOINT" in text or "XDG_CONFIG_HOME" in text:
+        return None
+    return os.environ.get("VOXTYPE_REMOTE_ENDPOINT"), True
+
+
+def points_here(pids, start_ns):
+    """"yes", "no" or "unknown": does Voxtype's [whisper] send to our port? Engine-blind on purpose,
+    like the dictation guard (`meeting start --engine whisper` would still send here)."""
+    path = config_path()
+    try:
+        st = os.stat(path)
+        with open(path, "rb") as f:
+            config = tomllib.load(f)
+    except (OSError, ValueError):  # missing (a meeting needs [meeting] enabled), unreadable, bad TOML
+        return "unknown"
+    whisper = config.get("whisper", {})
+    if not isinstance(whisper, dict):
+        return "unknown"
+    mode = whisper.get("mode") or whisper.get("backend") or "local"
+    endpoint = whisper.get("remote_endpoint", "")
+    if not isinstance(mode, str) or not isinstance(endpoint, str):
+        return "unknown"
+    remote = mode.strip().lower() == "remote"
+    if remote and endpoint_is_ours(endpoint):
+        return "yes"
+    if not pids:
+        return "no"  # no daemon, so nothing is sending
+    # VOXTYPE_REMOTE_ENDPOINT in the daemon's environment overrides the file (src/config/load.rs).
+    facts = daemon_env(pids[0])
+    if facts is None:
+        return "unknown"
+    override, same_home = facts
+    if override is not None and remote and endpoint_is_ours(override):
+        return "yes"
+    # The daemon read its config when it started and never reloads it: a "no" from a file changed
+    # since then, or from a daemon that reads another file, may not be what it really does.
+    argv = proc_argv(pids[0])[1:]
+    if not same_home or any(a in ("-c", "--config") or a.startswith("--config=") for a in argv):
+        return "unknown"
+    if start_ns is None or max(st.st_mtime_ns, st.st_ctime_ns) > start_ns:
+        return "unknown"
+    return "no"
+
+
+# --- decision and action -----------------------------------------------------------------------
+
+def evaluate():
+    """{"kill": bool, ...} for the current meeting_state."""
+    kind, word, mid = read_state(os.path.join(voxtype_dir(), "meeting_state"))
+    d = {"kill": False, "kind": kind, "word": word, "id": mid, "owner": None, "points": None, "pids": []}
+    if kind in ("missing", "idle"):
+        return d
+    d["owner"] = port_owner()
+    if d["owner"] == "own":
+        return d
+    d["pids"], start_ns = find_daemon()
+    d["points"] = points_here(d["pids"], start_ns)
+    d["kill"] = d["points"] != "no"
+    return d
+
+
+def fail_closed():
+    """After an unexpected error: kill unless the port is ours."""
+    try:
+        owner = port_owner()
+    except Exception:  # noqa: BLE001 - nothing may stop the fallback
+        owner = "none"
+    try:
+        pids = find_daemon()[0]
+    except Exception:  # noqa: BLE001
+        pids = []
+    return {"kill": owner != "own", "kind": "unknown", "word": "", "id": None, "owner": owner,
+            "points": "unknown", "pids": pids}
+
+
+def in_voxtype_service(pid):
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            return any(line.rstrip().endswith("/" + UNIT) for line in f)
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def stop_daemon(pids):
+    """SIGKILL the daemon first (no fork, fastest), then the whole voxtype.service cgroup (the OSD
+    children too). Returns ("stopped" | "failed" | "none", restarts): restarts is True when the
+    daemon ran as voxtype.service, whose Restart=on-failure brings it back after 5 s."""
+    restarts = any(in_voxtype_service(p) for p in pids)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    import subprocess  # after the kill: nothing may delay or prevent it
+    unit_killed = False
+    try:
+        unit_killed = subprocess.run(["systemctl", "--user", "kill", "--signal=SIGKILL", UNIT],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, timeout=3).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    deadline = time.monotonic() + 0.5
+    while any(alive(p) for p in pids) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    restarts = restarts or unit_killed
+    if any(alive(p) for p in pids):
+        return "failed", restarts
+    # rc 0 means voxtype.service was active, so its daemon got the signal too.
+    return ("stopped" if pids or unit_killed else "none"), restarts
+
+
+def stamp_path():
+    return os.path.join(runtime_dir(), "amd-npu-meeting-guard")
+
+
+def read_stamp():
+    """The last action, or {}: fields epoch, result, owner, id, notified (epoch of the last notice)."""
+    path = stamp_path()
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return {}
+        with open(path) as f:
+            parts = f.read(256).split()
+    except (OSError, UnicodeDecodeError):
+        return {}
+    if len(parts) != 5 or not parts[0].isdigit() or not parts[4].isdigit():
+        return {}
+    return dict(zip(("epoch", "result", "owner", "id", "notified"), parts))
+
+
+def write_stamp(result, d, notified):
+    """Read by `amd-npu status`: "<epoch> <result> <owner> <meeting id or -> <notified epoch>"."""
+    path = stamp_path()
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(f"{int(time.time())} {result} {d['owner'] or 'none'} {d['id'] or '-'} {notified}\n")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def notify(summary, body):
+    import subprocess
+    try:
+        subprocess.run(["notify-send", "-u", "critical", "-a", "AMD NPU", summary, body],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def act(d):
+    result, restarts = stop_daemon(d["pids"])
+    why = (f"another account is listening on port {PORT}" if d["owner"] == "other"
+           else f"nothing holds port {PORT} for this account (amd-npu-proxy.socket isn't running)")
+    log(f"meeting_state {d['kind']} {d['word']!r}, [whisper] sends here: {d['points']}, {why}; "
+        f"daemon pids {d['pids'] or 'none found'}: {result}")
+    if result == "none":
+        log("no Voxtype daemon is running, so nothing is recording (meeting_state was left by a stopped daemon)")
+        return
+    now = int(time.time())
+    last = int(read_stamp().get("notified", 0))
+    if result == "stopped" and 0 <= now - last < NOTIFY_EVERY:  # at most one notice a minute
+        write_stamp(result, d, last)
+        return
+    write_stamp(result, d, now)
+    if result == "failed":
+        notify("Meeting audio at risk",
+               f"Voxtype is recording a meeting and {why}, but amd-npu couldn't stop it. Stop it now: "
+               f"systemctl --user kill --signal=SIGKILL {UNIT} ('voxtype meeting stop' would send "
+               "the rest). Then run 'amd-npu doctor'.")
+        return
+    first = ("Another account on this computer is listening on port 52625, where Voxtype sends meeting audio."
+             if d["owner"] == "other" else
+             "Nothing holds port 52625 for this account (amd-npu-proxy.socket isn't running), so meeting "
+             "audio could reach another account.")
+    restart = " It restarts in a few seconds." if restarts else ""
+    fix = "Run 'amd-npu doctor'." if d["owner"] == "other" else "Run 'amd-npu enable' before the next meeting."
+    discard = (f" Delete the empty meeting: voxtype meeting recover --discard {d['id']}" if d["id"]
+               else " Delete the empty meeting: voxtype meeting recover, then --discard <id>")
+    notify("Meeting recording stopped",
+           f"{first} Voxtype was stopped at once (killed, so the audio it still held isn't sent).{restart} {fix}{discard}")
+
+
+def main():
+    path = os.path.join(voxtype_dir(), "meeting_state")
+    for _ in range(ROUNDS):
+        before = snapshot(path)
+        try:
+            d = evaluate()
+        except Exception as e:  # noqa: BLE001 - a bug must not let a foreign listener get audio
+            log(f"unexpected error ({type(e).__name__}: {e}); deciding by the port alone")
+            d = fail_closed()
+        if d["kill"]:
+            act(d)
+            return 0
+        if d["kind"] not in ("missing", "idle"):
+            log(f"meeting {d['word'] or d['kind']!r}: port {PORT} is {d['owner']}, [whisper] sends here: "
+                f"{d['points'] or '-'}; nothing to do")
+        if snapshot(path) == before:
+            return 0
+    log("meeting_state kept changing; checked it 20 times")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:  # noqa: BLE001 - act() itself failed: say so, never exit silently
+        log(f"failed: {type(e).__name__}: {e}")
+        sys.exit(0)

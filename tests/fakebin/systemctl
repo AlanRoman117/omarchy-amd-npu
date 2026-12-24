@@ -1,0 +1,23 @@
+#!/bin/bash
+# Test stand-in for systemctl: logs its arguments and never touches a real unit.
+#   FAKE_SYSTEMCTL_RC  exit code for `kill` (default 0)
+#   FAKE_SHOW          output for `show` (FAKE_SHOW_RC its exit code)
+#   FAKE_ACTIVE        space-separated unit=state pairs for is-active/is-failed (others: inactive)
+[[ -n $FAKE_LOG ]] && printf 'systemctl %s\n' "$*" >>"$FAKE_LOG"
+args=("$@"); [[ ${args[0]} == --user ]] && args=("${args[@]:1}")
+state_of() { local p; for p in $FAKE_ACTIVE; do [[ ${p%%=*} == "$1" ]] && { echo "${p#*=}"; return; }; done; echo inactive; }
+case ${args[0]} in
+  kill) exit "${FAKE_SYSTEMCTL_RC:-0}" ;;
+  show) printf '%s\n' "${FAKE_SHOW:-Environment=
+EnvironmentFiles=
+UnsetEnvironment=}"; exit "${FAKE_SHOW_RC:-0}" ;;
+  is-active | is-failed)
+    quiet=0 rc=0; want=active; [[ ${args[0]} == is-failed ]] && want=failed
+    for u in "${args[@]:1}"; do
+      [[ $u == --quiet || $u == -q ]] && { quiet=1; continue; }
+      s=$(state_of "$u"); ((quiet)) || echo "$s"; [[ $s == "$want" ]] || rc=3
+    done
+    exit $rc ;;
+  is-enabled) exit 1 ;;
+esac
+exit 0
