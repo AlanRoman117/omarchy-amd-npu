@@ -138,6 +138,13 @@ Panel {
   // "remote", which then stands in for it.
   readonly property bool backendNpu: info.onNpu === undefined ? info.backend === "remote" : !!info.onNpu
   readonly property bool onNpu: backendNpu && info.service === "active" && !exclusive
+  // Voxtype's daemon isn't running (voxtype.service failed or inactive, e.g. after the meeting guard
+  // stopped it). Only when the CLI says so (voxtypeRunning) and Voxtype is set up (backend not "-").
+  readonly property bool voxStopped: info.voxtypeRunning === false && !!info.backend && info.backend !== "-"
+  // bin/amd-npu's meetingGuard: null when there's nothing to guard (meetings off, or Voxtype doesn't
+  // send here); "off" (the path unit isn't running) and "blind" (state_file disabled) only while
+  // Voxtype's meetings are on.
+  readonly property bool meetingGuardDown: info.meetingGuard === "off" || info.meetingGuard === "blind"
   // "foreign": another account listens where 127.0.0.1:52625 traffic would go (loopback, 0.0.0.0,
   // ::, ::1 or ::ffff:127.0.0.1; port hex CD91). It would receive the audio and choose the text
   // Voxtype types, so this is checked before anything talks to it.
@@ -268,6 +275,7 @@ Panel {
     if (busy === "embedOff") return "UNLOADING EMBEDDINGS..."
     if (released) return "RELEASED"
     if (status !== "ready") return "STOPPED"
+    if (voxStopped) return "VOXTYPE STOPPED"
     if (exclusive) return "LLM ONLY"
     if (info.guardIgnored === true) return "GUARD OFF"
     if (llm && backendNpu) return "READY + LLM"
@@ -806,7 +814,8 @@ Panel {
     active: root.recWarn
     dimmed: root.status !== "ready" && !root.recording
     tooltipText: root.opened || root.recording ? "" : (root.status === "ready"
-      ? (root.info.guardIgnored === true ? "AMD NPU: guard off"
+      ? (root.voxStopped ? "AMD NPU: Voxtype stopped"
+      : root.info.guardIgnored === true ? "AMD NPU: guard off"
       : (!root.backendNpu && !root.exclusive && !root.released ? "AMD NPU: dictation not on the NPU"
       : (root.llm ? "AMD NPU: dictation + " + root.llm.name : "AMD NPU: dictation ready")))
       : (root.stuck ? "AMD NPU: driver stuck, reboot needed" : (root.released ? "AMD NPU: released"
@@ -893,7 +902,7 @@ Panel {
               Text {
                 textFormat: Text.PlainText
                 text: root.statusCaption()
-                color: root.status === "ready" && !root.exclusive && root.info.guardIgnored === true ? Commons.Color.urgent : Qt.darker(root.bar.foreground, 1.4)
+                color: root.status === "ready" && (root.voxStopped || (!root.exclusive && root.info.guardIgnored === true)) ? Commons.Color.urgent : Qt.darker(root.bar.foreground, 1.4)
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
@@ -1046,6 +1055,32 @@ Panel {
             visible: !root.setupMode && root.info.guardIgnored === true
             textFormat: Text.PlainText
             text: "Guard off: Voxtype ignores its [output] section (run amd-npu doctor)"
+            color: Commons.Color.urgent
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+            width: parent.width
+          }
+
+          // Voxtype's daemon isn't running: no dictation, no meetings (after a meeting-guard stop, or a crash).
+          Text {
+            visible: !root.setupMode && root.voxStopped
+            textFormat: Text.PlainText
+            text: "Voxtype isn't running: amd-npu doctor, then systemctl --user start voxtype"
+            color: Commons.Color.urgent
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+            width: parent.width
+          }
+
+          // Voxtype's meetings are on but the meeting guard can't protect them.
+          Text {
+            visible: !root.setupMode && root.meetingGuardDown
+            textFormat: Text.PlainText
+            text: root.info.meetingGuard === "blind"
+              ? "Meeting guard blind: Voxtype's state_file is disabled, so meetings aren't guarded (amd-npu doctor)"
+              : "Meeting guard off while Voxtype meetings are on: run amd-npu enable"
             color: Commons.Color.urgent
             font.family: root.bar.fontFamily
             font.pixelSize: Style.font.bodySmall
