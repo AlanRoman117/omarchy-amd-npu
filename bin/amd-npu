@@ -1430,16 +1430,22 @@ cmd_unload() {
 }
 
 cmd_chat() {
-  local m=${1:-} think=0
-  [[ ${2:-} == --think || ${1:-} == --think ]] && think=1
-  [[ $m == --think ]] && m=""
+  local m="" think=0 a
+  local -a opts=()
+  for a in "$@"; do
+    case $a in
+      --think) think=1 ;;
+      --no-anim) opts+=(--no-anim) ;;
+      *) [[ -n $m ]] || m=$a ;;
+    esac
+  done
   not_released
   server_up || die "The NPU server isn't running (amd-npu enable)."
   [[ -n $m ]] || m=$(loaded_llm)
   [[ -n $m ]] || die "No model loaded. Load one first (amd-npu load <model>) or name it: amd-npu chat <model>"
   require_downloaded_llm "$m"
   [[ $m == "$(loaded_llm)" ]] || { npu_guard; cmd_load "$m" >/dev/null; }
-  "${PYI[@]}" "$ROOT/lib/chat.py" "$URL" "$m" "$think"
+  "${PYI[@]}" "$ROOT/lib/chat.py" "$URL" "$m" "$think" "${opts[@]+"${opts[@]}"}"
 }
 
 # Measures the loaded LLM: prints human text, or "ok <prefill> <decode> <tokens>" with --raw.
@@ -1630,8 +1636,9 @@ Local models
   load <model> --exclusive
                         Give the LLM the NPU alone; dictation falls back to the CPU model
   unload                Drop the LLM; Whisper-only again (and back on the NPU)
-  chat [model] [--think]
-                        Chat in the terminal with the loaded model
+  chat [model] [--think] [--no-anim]
+                        Chat in the terminal with the loaded model (--no-anim, or
+                        AMD_NPU_CHAT_ANIM=0, turns its animations off)
   bench-llm [--raw]     Measure the loaded model's generation speed
   embed on|off|status   Load the embedding model ($EMBED_MODEL, ~0.6 GB) next to Whisper
                         for local RAG tools: POST $URL/v1/embeddings (it waits while
