@@ -621,6 +621,13 @@ class View:
         cutoff = None if now is None else now - FADE
         row, first, keep = self.row, None, None
         n = len(row)
+        # The word still arriving stays new as a whole until the text stalls: at the NPU's 6 to 7
+        # tokens a second the gap between two pieces of one word is longer than FADE.
+        open_at = self._open_word()
+        if open_at is not None and cutoff is not None and now - self.last_text < STALL:
+            n = open_at
+            if any(e[3] for e in row[open_at:]):
+                keep = open_at
         i = min(self.fresh_at, n)
         while i < n:
             if row[i][0] == " ":
@@ -638,14 +645,24 @@ class View:
                         self.fresh -= 1
                         if first is None and k < self.shown:
                             first = k
-            elif newest and keep is None:
+            elif newest and (keep is None or i < keep):
                 keep = i
             i = j
-        self.fresh_at = n if keep is None else keep
+        self.fresh_at = len(row) if keep is None else keep
         if first is not None and (self.repaint is None or first < self.repaint):
             self.repaint = first
         if cutoff is None:
             self.fresh = 0
+
+    def _open_word(self):
+        """Where the word that may still be arriving starts in the row, or None."""
+        row = self.row
+        if self.spaces or not row or row[-1][0] == " " or row[-1][1] == 2:
+            return None  # a space came after it, or it is a wide character: it is complete
+        i = len(row)
+        while i > 0 and row[i - 1][0] != " " and row[i - 1][1] != 2:
+            i -= 1
+        return i
 
     def check_size(self):
         """Follow a resize: new text uses the new width; a row that no longer fits is ended."""
@@ -704,7 +721,10 @@ class View:
             return FRAME
         due = []
         if self.fresh:  # settle the last words once the text pauses (batches settle the rest)
-            due.append(self.last_text + FADE)
+            open_at = self._open_word()
+            if open_at is None or any(e[3] for e in self.row[min(self.fresh_at, open_at):open_at]):
+                due.append(self.last_text + FADE)
+            # (a word still arriving waits for the stall, which is due below anyway)
         if self.last_text:  # answer or thinking text: pulse the cursor once it stalls
             due.append(self.last_text + STALL if now < self.last_text + STALL else now + FRAME)
         return max(0.01, min(due) - now) if due else None
@@ -914,7 +934,17 @@ class Reply:
                     raise BadReply("bad answer from the server")
                 self.length = int(length)
             self.json = "json" in headers.get("content-type", "") or status != 200
-        self._decode()
+        try:
+            self._decode()
+        except BadReply as error:
+            # Text that arrived whole before the bad part (in the same read) is still shown.
+            try:
+                events = self._events()
+            except BadReply:
+                events = []
+            if any(kind != "chunk" for kind, _ in events):
+                return events
+            return events + [("error", str(error))]
         return self._events()
 
     def _decode(self):
@@ -1197,9 +1227,9 @@ def chat(term, url, model, think):
             continue
         messages.append({"role": "assistant", "content": answer})
         speed = usage.get("decoding_speed_tps") if usage else None
-        if _number(speed) and speed > 0:
-            tokens = usage.get("completion_tokens")
-            tokens = tokens if isinstance(tokens, int) and not isinstance(tokens, bool) else "?"
+        tokens = usage.get("completion_tokens") if usage else None
+        tokens = tokens if isinstance(tokens, int) and not isinstance(tokens, bool) else "?"
+        if _number(speed) and 0 < speed < 1e6 and (tokens == "?" or 0 <= tokens < 1e9):
             view.line((f"{speed:.1f} tok/s · {tokens} tokens", "muted"))
         view.line()
 

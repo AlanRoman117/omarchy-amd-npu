@@ -70,8 +70,11 @@ cursor, new words, the pulse), `muted` (hints, thinking text, the speed line), `
   also after Ctrl+C, an error or a signal. If no text arrives for 0.8 s (for example while
   dictation has the NPU), the cursor breathes.
 - **Settling words:** new text is drawn in the accent colour and turns to the normal text colour
-  0.15 s after the newest character of its word: whole words settle, never part of a word (a CJK
-  character counts as a word). Only the characters that settle are redrawn: the chat steps back
+  0.15 s after the newest character of its word, once the word is complete (a space came after
+  it). The word still arriving keeps the accent until the text stalls (0.8 s): at the NPU's 6 to
+  7 tokens a second, two pieces of one word are about 156 ms apart, longer than 0.15 s. So whole
+  words settle, never part of a word (a CJK character counts as a word), and the loop doesn't
+  wake up while it waits for the rest of a word. Only the characters that settle are redrawn: the chat steps back
   with `CSI n D` and moves forward over what is still new. If those characters include any whose
   width terminals disagree on (emoji with variation selectors and similar), the whole row is
   redrawn from column 0 instead.
@@ -126,7 +129,7 @@ chat process's own time, from `/proc/<pid>/task/*/schedstat`. Write calls come f
 | new, `AMD_NPU_CHAT_ANIM=0` | 7 | 0.29 s | 1.03 | 6.4 |
 | new, `AMD_NPU_CHAT_ANIM=0` | 25 | 0.28 s | 1.01 | 6.4 |
 
-Run-to-run noise is about ±0.03 s. Most of the CPU goes on reading the stream (HTTP chunks plus
+Run-to-run noise is about ±0.05 s. Most of the CPU goes on reading the stream (HTTP chunks plus
 one `json.loads` per token), the same for old and new. At 25 tok/s, 0.25 s per 1000 tokens is
 about 0.6% of one core.
 
@@ -147,7 +150,7 @@ How the costs came down during the work:
 
 ## Tests
 
-- `python3 -I tests/test_chat.py`: 37 tests, about 40 s. They check:
+- `python3 -I tests/test_chat.py`: 39 tests, about 40 s. They check:
   - golden wraps at 20, 40 and 80 columns, also with 25 random chunkings each (inside words,
     between a letter and its accent);
   - words never split, at 5 more widths;
@@ -179,6 +182,8 @@ and 49000. They're small, so they ship with the plugin.
 
 ## Known limits
 
+- After `kill -9` in the middle of an answer nothing can restore the terminal: typed keys stay
+  hidden and so does the cursor. `stty sane` (or `reset`) brings both back.
 - Text printed before a resize keeps its line breaks. On a shrink, the row being written ends where
   it was and the answer goes on below it, at its indent. Its newest word can keep the accent
   colour: the terminal has re-flowed (or cut) that row, so the chat no longer knows where it is.
@@ -201,8 +206,13 @@ and 49000. They're small, so they ship with the plugin.
 | S4 parser tests | `Reply` split out of `Stream`, table tests whole and byte by byte |
 | S5 leading spaces | spaces placed at a line start are capped to the room left |
 | N2-N9 | indent kept after a shrink; any terminal width; last line without newline; 1xx skipped; bidi stripped; docs fixed; `tests/vt.py` has its own width table |
-| Look and feel | whole-word settling, pulse at 4 frames a second, stall pulse during thinking, no blank row after `(stopped)` and `request failed` |
+| Look and feel | whole-word settling (round 2: also at the NPU's speed), pulse at 4 frames a second, stall pulse during thinking, no blank row after `(stopped)` and `request failed` |
 
 The fuzzer also found, and these were fixed: a combining mark after pending spaces was printed
 before them; spaces inside code blocks stayed "new" forever (keeping a timer alive); a
 combining mark on a space could be left in the accent colour; a stray U+FE0F after a space.
+
+Round 2 (PASS WITH CHANGES, no further gate): R1 the word still arriving stays new until the text
+stalls (test at 156 ms gaps); R2 text that arrived whole before a malformed chunk in the same read
+is still shown, then the error (test); R3 the speed line only for 0 < tok/s < 1e6 and fewer than
+1e9 tokens (hostile-server test with NaN, 1e308 and 10^30); R4 these doc fixes.

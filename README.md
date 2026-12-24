@@ -188,7 +188,8 @@ new words appear in the accent colour and settle. To turn the animations off, ru
 in `~/.config/hypr/hyprland.lua`, for windows opened after your next login). `NO_COLOR=1` drops the
 colours. Piped output is plain text: the header, the `you ›` prompts, the answers and the speed
 lines, with no colour codes. Keys you type during an answer don't show; they wait for the next
-prompt (Enter sends them then). Ctrl+Z is ignored while an answer streams. It's a local terminal client, so the browser protection
+prompt (Enter sends them then). Ctrl+Z is ignored while an answer streams. (If the chat is killed outright mid-answer, with
+`kill -9`, the terminal keeps typing hidden: `stty sane` or `reset` fixes it.) It's a local terminal client, so the browser protection
 below stays as it is. To open it from a key, bind `omarchy-shell alanroman117.amd-npu chat`.
 
 **While you hold F9**, a countdown shows how long you can keep talking before Voxtype's recording

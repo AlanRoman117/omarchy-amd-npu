@@ -309,10 +309,17 @@ class Styles(unittest.TestCase):
         screen.feed("".join(out.data))
         letters = [st for st, ch in zip(screen.styles(0), "hello world") if ch != " "]
         self.assertTrue(all("38;2;139;203;177" in st for st in letters))  # in the accent colour
-        view.tick(1.0 + chat.FADE + 0.01)  # the text pauses: it settles in place
-        screen.feed("".join(out.data[-1:]))
+        n = len(out.data)
+        view.tick(1.0 + chat.FADE + 0.01)  # "hello" settles in place; "world" may still go on
+        screen.feed("".join(out.data[n:]))
+        self.assertEqual(screen.styles(0)[:5], [""] * 5)
+        self.assertTrue(all("38;2;139;203;177" in st for st in screen.styles(0)[6:11]))
+        n = len(out.data)
+        view.tick(1.0 + chat.STALL + 0.01)  # the text has stalled: the last word settles too
+        screen.feed("".join(out.data[n:]))
         self.assertEqual(screen.text(), "hello world" + chat.CURSOR)
-        self.assertEqual(screen.styles(0)[:11], [""] * 11)
+        letters = [st for st, ch in zip(screen.styles(0), "hello world") if ch != " "]
+        self.assertEqual(letters, [""] * 10)  # (a space's colour doesn't show)
         self.assertEqual(view.fresh, 0)
 
     def test_timeouts_sleep_when_idle(self):
@@ -489,6 +496,12 @@ REPLIES = [
 ]
 
 
+class ReplyBadAfterGood(unittest.TestCase):
+    def test_good_text_before_a_bad_chunk_in_the_same_read(self):
+        reply = chat.Reply()
+        self.assertEqual(reply.feed(H + tok("hi") + b"-5\r\nabc"), [OK, BAD])
+
+
 def parse(data, step=None):
     reply, events = chat.Reply(), []
     pieces = [data] if step is None else [data[i:i + step] for i in range(0, len(data), step)]
@@ -575,6 +588,12 @@ class Hostile(unittest.TestCase):
             (H + ev(b"[" * 200000) + tok("six") + END, "fake-model:1b › six"),
             (H + ev(b'{"choices":[{"delta":{"content":"a\\ud83d b \\u202eseven"}}]}') + END,
              "fake-model:1b › a b seven"),
+            (H + tok("x") + ev(b'{"choices": [], "usage": {"decoding_speed_tps": NaN, "completion_tokens": 3}}')
+             + END, "fake-model:1b › x"),
+            (H + tok("y") + ev({"choices": [], "usage": {"decoding_speed_tps": 1e308, "completion_tokens": 3}})
+             + END, "fake-model:1b › y"),
+            (H + tok("z") + ev({"choices": [], "usage": {"decoding_speed_tps": 7.0, "completion_tokens": 10 ** 30}})
+             + END, "fake-model:1b › z"),
             (H + b"-5\r\nabc", "request failed: bad answer from the server"),
             (b"HTTP/1.1 200 OK\r\nX: " + b"a" * (70 << 10), "request failed: bad answer from the server"),
         ]
@@ -771,6 +790,32 @@ class Fuzz(unittest.TestCase):
                     screen = vt.Screen(width + 1)
                     screen.feed("".join(out.data))
                     self.assertEqual(screen.soft_wraps, 0)
+
+    def test_words_settle_whole_at_npu_speed(self):
+        # 6.4 tok/s: 156 ms between pieces, longer than FADE. A word split across two pieces
+        # must not settle its first half while the second is on its way.
+        view, out = make_view(60)
+        view.begin("m ›")
+        view.waiting = None
+        t = 100.0
+        for piece in ["On this la", "ptop the N", "PU sits"]:
+            view.feed(piece, "text", t)
+            view.flush(t)
+            wait = view.timeout(t)
+            self.assertGreaterEqual(wait, chat.FADE - 0.001)  # no 10 ms wake-ups
+            view.tick(t + min(wait, 0.155))
+            screen = vt.Screen(61)
+            screen.feed("".join(out.data))
+            for word in screen.text().split("m ›", 1)[1].split():
+                start = screen.text().split("\n")[0].index(word)
+                styles = {screen.lines[0][k][1] for k in range(start, start + len(word))}
+                self.assertEqual(len(styles), 1, (piece, word, styles))
+            t += 0.156
+        # Once the text stalls, the last word settles too.
+        view.tick(t + chat.STALL)
+        screen = vt.Screen(61)
+        screen.feed("".join(out.data))
+        self.assertFalse([c for c in screen.lines[0] if c[0].strip() and ACCENT in c[1] and "1;" not in c[1]])
 
     def test_words_settle_whole(self):
         view, out = make_view(40)

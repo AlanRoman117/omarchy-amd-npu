@@ -566,7 +566,8 @@ because only NPU dictations are counted.
     (`tests/vt.py`) has its own hand-written width table, so a width bug in the chat shows up there.
     Indents are capped (`_cap`) so a wide character always fits; terminals of any width work.
   - Only the current row is ever redrawn. Words settle from the accent colour as whole words
-    (never mid-word); they are recoloured in place with `CSI n D` only when every character
+    (never mid-word; the word still arriving waits for the 0.8 s stall, because at 6 to 7 tok/s
+    its pieces are ~156 ms apart, longer than FADE); they are recoloured in place with `CSI n D` only when every character
     involved is in `_width_safe` (ASCII to Latin Extended, CJK, Hangul), otherwise the row is
     redrawn from `\r`. Spaces are never "new"; a combining mark is redrawn with the character it
     sits on.
@@ -576,7 +577,8 @@ because only NPU dictations are counted.
     off, Ctrl+C prints no `^C` either (that once doubled letters on the real NPU); the row is still
     redrawn from `\r` when stdin isn't the terminal. SIGTERM, SIGHUP and SIGQUIT exit through
     `sys.exit(128 + n)`, so the finally blocks restore the echo, the cursor and the colours;
-    `main()` also restores them on any exit. Test with a pty: `tcgetattr(master)[3] & ECHO`.
+    `main()` also restores them on any exit (not after `kill -9`: then `stty sane` or `reset`).
+    Test with a pty: `tcgetattr(master)[3] & ECHO`.
   - Resizes: a SIGWINCH handler that only sets a flag, installed **before** `import readline`.
     Readline's C handler chains to whatever was installed when it loaded, so the order keeps both
     working. Installed after, it would replace readline's, and the input line would stop
@@ -601,7 +603,7 @@ because only NPU dictations are counted.
   - Theme file: opened `O_NONBLOCK`, read only if it is a regular file of at most 64 KiB, parsed
     with `tomllib.loads` under `except Exception` (FIFOs, `/dev/zero`, deep nesting all mean no
     theme).
-  - Testing: `python3 -I tests/test_chat.py` (37 tests, about 40 s); watch it with
+  - Testing: `python3 -I tests/test_chat.py` (39 tests, about 40 s); watch it with
     `python3 -I tests/demo.py`.
     Never point tests at 52625. On the Z13 at 6.4 to 6.8 tok/s (gemma4-it:12b, shared) it used
     0.22 s of CPU per 1000 tokens and about 1.2 writes per token.
