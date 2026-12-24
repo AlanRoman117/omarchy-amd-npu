@@ -1,0 +1,6 @@
+#!/bin/sh
+# Test stand-in for the Voxtype CLI: answers nothing (the guard-effective check reads "unknown").
+# FAKE_VOX_SLEEP: seconds to hang first (to test bin/amd-npu's 3 s timeout).
+[ -n "$FAKE_LOG" ] && printf 'voxtype %s\n' "$*" >>"$FAKE_LOG"
+[ -n "$FAKE_VOX_SLEEP" ] && sleep "$FAKE_VOX_SLEEP"
+exit 1

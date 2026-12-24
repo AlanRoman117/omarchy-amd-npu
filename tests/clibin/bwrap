@@ -1,0 +1,3 @@
+#!/bin/sh
+# Test stand-in: run the command without hiding anything (the fake flm never opens the NPU).
+while [ "$1" != -- ]; do shift; done; shift; exec "$@"

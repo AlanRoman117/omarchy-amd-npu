@@ -15,29 +15,34 @@ see `to-do.md`. Renamed from `omarchy-npu-dictation` in 0.2.0.
 | `CountdownOverlay.qml` | The dictation countdown: its own layer-shell window (namespace `amd-npu-countdown`) in Omarchy's OSD style, placed above Voxtype's waveform |
 | `Widget.qml` | Bar icon + popup card, built on Omarchy's `Panel` + `KeyboardPanel` (same pattern as `plugins/panels/power/Panel.qml`). IPC target `alanroman117.amd-npu`: `open`, `close`, `toggle`, `refresh`, `chat`. Chat opens a plain floating terminal (`xdg-terminal-exec --app-id=org.omarchy.terminal`), not `omarchy-launch-floating-terminal-with-presentation`, whose logo and "press any key" don't suit a chat |
 | `bin/amd-npu` | Setup, dictation and model commands (`amd-npu help`) |
-| `lib/chat.py` | Terminal chat, stdlib only (its own file because an interactive script can't read the terminal if its code comes in on stdin). Turns readline's bracketed paste back on (Python disables it), so a multi-line paste is one message; test with a pty sending `ESC[200~...ESC[201~` |
+| `lib/chat.py` | Terminal chat, stdlib only (its own file because an interactive script can't read the terminal if its code comes in on stdin). Turns readline's bracketed paste back on (Python disables it), so a multi-line paste is one message; test with a pty sending `ESC[200~...ESC[201~`. Word wrap, theme colours and animations: see "Terminal chat" below and `docs/chat-ui-notes.md` |
+| `tests/` | Stdlib only, no NPU (`tests/README.md` says how to run them). Chat: `test_chat.py`, `fake_server.py` (FastFlowLM-shaped SSE on 127.0.0.1:47000-49000), `pty_chat.py` (the chat in a pty, rendered by `vt.py`), `bench_chat.py` (CPU, writes and bytes per token), `demo.py` (a scripted chat in your own terminal). Meeting guard: `test_meeting_guard.py` (unit + stub-daemon timing; `MG_SYSTEMD=1` adds transient path-unit tests), `test_cli_meeting.sh` (bin/amd-npu wiring in a sandbox), `test_units.sh` (systemd-analyze); stand-ins in `tests/fakebin` and `tests/clibin`, safety interlocks in `guard_harness.py` |
 | `systemd/amd-npu.service` | FastFlowLM on `127.0.0.1:6669` (a browser "bad port"), `--cors 0`. Reads `%E/amd-npu/server.env` (`FLM_LLM`, `FLM_ASR`, `FLM_CTX`, `FLM_EMBED`); `%E` = `$XDG_CONFIG_HOME`, which FastFlowLM also uses. Sandboxed (0.8.0): `PrivateUsers`, read-only models dir, `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp`, `SystemCallFilter=@system-service`, empty capability set, `RestrictAddressFamilies`, `ProtectProc=invisible` and more; the server scores 1.8 and the proxy 1.6 (0.14.0 added `PrivateDevices=yes`) in `systemd-analyze --user security`. FastFlowLM writes nothing in `$HOME` at runtime. `Wants=` the proxy |
 | `lib/proxy.py` + `systemd/amd-npu-proxy.service` | The public API on `127.0.0.1:52625`. `enable` copies `proxy.py` to `~/.local/share/amd-npu/`. Default-deny: only the exact method+path pairs in `ROUTES` are forwarded (`/api/pull`, `/load`, `/api/cancel`, `/api/npu/status` are refused); non-plain targets (`%`, trailing `/`, absolute form) get 400 (Python itself collapses a leading `//`). Refuses foreign `Origin`/`Sec-Fetch-Site` (allowlist `AMD_NPU_ALLOWED_ORIGINS`, `*` ignored), bad `Host`, non-JSON bodies on JSON endpoints, models that aren't downloaded (JSON `model` and `name`; multipart must have at most one real `model` field), duplicate/negative/CL+TE lengths. Sets Content-Length itself, 60 s per whole request, 16 concurrent requests (taken after the request arrives), and authenticates every connection it opens to 6669 (0.12.1, HANCORE's second note on 3a5bff5): it connects first, then requires the server end of that exact TCP 4-tuple (local 127.0.0.1:6669, remote our ephemeral port, ESTABLISHED, exactly one) to be this UID in `/proc/net/tcp`, retrying ~50 ms while the accepted socket settles, and only then sends the request (`upstream_connection_owned`). The old 5 s cached listener check left a window where FastFlowLM could exit and another account bind 6669. No cache: ~1 ms per request. Refuses a JSON `backend` key (FastFlowLM 1.0.9). `PartOf=amd-npu.service`; since 0.12.0 it takes its listening socket from `amd-npu-proxy.socket` (fd 3) and binds itself only when started without it |
 | `systemd/amd-npu-proxy.socket` | Holds 127.0.0.1:52625 for this account (`WantedBy=sockets.target`) so the port is never free between proxy/server restarts or while released. `enable` migrates (stops the old proxy, `enable --now` the socket); `disable` lets it go |
 | `lib/dictation-guard.py` | Voxtype's `[output] pre_recording_command`, copied to `~/.local/share/amd-npu/`: cancels the recording (`voxtype record cancel`) and notifies when Voxtype is in remote mode at our URL and 52625's listener isn't this UID. Stdlib only |
+| `lib/meeting-guard.py` + `systemd/amd-npu-meeting-guard.{path,service}` | The meeting guard (see "Meeting guard" below): the path unit watches `%t/voxtype/meeting_state`, the oneshot runs the script (copied to `~/.local/share/amd-npu/`), which SIGKILLs the Voxtype daemon when a meeting runs while 52625 isn't this UID's. Stdlib only |
 
 Modes, all driven by `server.env`: **whisper** (`FLM_LLM=` empty), **share** (LLM + `FLM_ASR=1`),
 **exclusive** (LLM + `FLM_ASR=0`, Voxtype switched to `mode = "local"`, notifications both ways).
 `FLM_EMBED=1` (`amd-npu embed on`, 0.10.0) adds the embedding model in any mode; `env_write` keeps it
 unless told otherwise, so `unload`, `resume` and `enable` don't drop it.
 
-## Current state (2026-10-02)
+## Current state (2026-12-24)
 
-- Version 0.10.0 (embeddings: `amd-npu embed on|off|status`, `FLM_EMBED`, 2026-10-15). PRs #1-#26 are merged and `main` is what's installed. Live-checked 2026-10-15 on the Z13: `embed on` next to Whisper, 0.26 s per embedding, dictation 3.3 s alone and +0.3 s behind one embedding call (+9 s behind a batch of 32: callers keep batches at 1 to 2 texts). Public on GitHub since
-  2026-09-30.
-- **This is already the "proper" plugin.** Omarchy has no plugin store or registry: a plugin is a
-  git repo with `manifest.json`, installed with `omarchy plugin add <git url>`, and sharing means
-  posting that line (Omarchy Discussions, Discord). Omarchy never runs plugin install hooks or
-  sudo, and plugins land disabled, so the card guides setup instead (see the setup states below).
+- Version 0.15.0: the Voxtype 1.3 round, the terminal chat's word wrap, theme colours and
+  animations, and the meeting guard (Fable gates passed, live-tested with the owner on 2026-12-24).
+  Public on GitHub since 2026-09-30 and listed on the **Omarchy plugin marketplace** (a reviewer's
+  notes there led to 0.11.1 and 0.11.2). A plugin is still a git repo with `manifest.json`,
+  installed with `omarchy plugin add <git url>`. Omarchy never runs plugin install hooks or sudo,
+  and plugins land disabled, so the card guides setup instead (see the setup states below).
+- Embeddings (0.10.0, live-checked 2026-10-15 on the Z13): 0.26 s per embedding next to Whisper,
+  dictation 3.3 s alone and +0.3 s behind one embedding call (+9 s behind a batch of 32: callers
+  keep batches at 1 to 2 texts).
 - The maintainer's Voxtype config has **no `[osd]` section** (default `top_margin` 0.85) since
   0.6.0; the countdown positions itself.
 - The maintainer's Z13 normally runs **Whisper only** (`FLM_LLM=` empty), with Voxtype on the NPU.
-  `qwen3.5:4b`, `gemma4-it:e4b` (its flash twin comes with it) and `gemma4-it:12b` are downloaded for testing (`qwen3.5:0.8b` and `gemma4-it:e2b` were removed 2026-10-21; `~/Work/npu-lab/battery/session.sh` still loads `qwen3.5:0.8b`, so re-pull it before rerunning Test A).
+  Only `gemma4-it:12b` is downloaded for testing (the others, last `qwen3.5:4b` and `gemma4-it:e4b`, were removed by 2026-11-12; `~/Work/npu-lab/battery/session.sh` still loads `qwen3.5:0.8b`, so re-pull it before rerunning Test A).
 - The installed plugin (`~/.config/omarchy/plugins/alanroman117.amd-npu/`) is a git clone of the
   public `main`. Keep it in sync after a merge with `omarchy plugin update alanroman117.amd-npu`.
   If `Widget.qml` changed, also run `omarchy restart shell`.
@@ -122,7 +127,9 @@ clone once installed with `omarchy plugin add`). Edits here don't reach it until
 
 ## README screenshots (`docs/screenshots/`)
 
-`preview.png` at the repo root (README top and the marketplace's card image) is a real shot in Osaka Jade (1920x1080 from the external monitor for 0.12.0, 2560x1600 from the laptop for 0.11.4; either works, the marketplace resizes it): card open, countdown with live waveform, bar chip timer. Retake it on an empty workspace (`hyprctl dispatch 'hl.dsp.focus({ workspace = "9" })'`), open the card, `voxtype record start`, someone talking, capture within ~3 s (before the silence warning), `record cancel`, switch back. If you prompt the talker with a notification, dismiss it before capturing (`omarchy notification dismiss "<summary>"`) or it covers the card's header; strip metadata with `magick -strip -define png:exclude-chunks=date,time`.
+**Theme for new shots: Jade Horse** (it replaced Osaka Jade in Omarchy, 2026-11-21), for the card and for Voxtype's waveform, which follows the theme. The card states and `preview.png` are Jade Horse, retaken 2026-12-24 on the 1920x1080 external monitor at scale 1 (embeddings on for the four state shots, off in `preview.png`; share: gemma4-it:12b with `--ctx 131072`; NPU only: the same model at its default). `card-models.png` and `desktop-models.png` are still Osaka Jade: they show seven downloaded models, and only one was downloaded at the retake.
+
+`preview.png` at the repo root (README top and the marketplace's card image) is a real shot (1920x1080 from the external monitor for 0.12.0, 2560x1600 from the laptop for 0.11.4; either works, the marketplace resizes it): card open, countdown with live waveform, bar chip timer. Retake it on an empty workspace (`hyprctl dispatch 'hl.dsp.focus({ workspace = "9" })'`), open the card, `voxtype record start`, someone talking, capture within ~3 s (before the silence warning), `record cancel`, switch back. If you prompt the talker with a notification, dismiss it before capturing (`omarchy notification dismiss "<summary>"`) or it covers the card's header; strip metadata with `magick -strip -define png:exclude-chunks=date,time`.
 
 Card states: `card-whisper.png`, `card-share.png`, `card-exclusive.png`, `card-released.png` (qwen3.5:0.8b)
 and `card-setup.png` (the forced `install` state), retaken 2026-10-16 in Osaka Jade on the Z13 screen
@@ -160,6 +167,10 @@ because only NPU dictations are counted.
 - **Third-party widgets get a restricted bar API** (`PluginBarApi`: `run`, tooltips, popouts,
   `moduleWidgets`), with **no `shellQuote`**. Quote shell arguments locally (`quote()` in
   `Widget.qml`). Check `journalctl --user | grep omarchy-shell` for `TypeError` after any widget change.
+- **Bar text goes in `labelText` (Omarchy 4.6+).** `BarIconButton` fits whatever is in `text` to
+  the icon size, so a `text: "4:58"` countdown rendered at about 5 px. The chip keeps its icon in
+  `text` and puts the countdown in `labelText` (the built-in battery widget does the same), empty on
+  vertical bars, which can't fit a label.
 - **Keep `Widget.qml` ASCII.** Some editors and tools turn `\uXXXX` escapes into literal glyphs;
   convert them back before committing (`grep -P '[^\x00-\x7F]' Widget.qml` must find nothing). The
   chip icon is `\udb81\ude1a` (U+F061A, nf-md-chip); the buttons use BMP Font Awesome glyphs.
@@ -176,8 +187,129 @@ because only NPU dictations are counted.
   Voxtype is in remote mode at our URL. `voxtype_guard_on/off` prepend/strip
   `python3 <path>/dictation-guard.py; ` so a user's own hook survives. Test the cancel path by
   stopping the socket (`systemctl --user stop amd-npu-proxy.socket amd-npu-proxy.service`), then
-  `voxtype record start`: the log shows "pre_recording hook failed ... port 52625 is none" and the
-  state is idle at once. Restart the socket after.
+  `voxtype record start`: the log shows "pre_recording hook failed ... nothing holds port 52625 for this account" and the
+  state is idle ~50 ms after the hook (0.15.0; it was 2 s before, see Voxtype 1.3.0). Restart the socket after.
+- **Meeting guard (Voxtype 1.3.2 source read 2026-12-24; review in the lab's `voxtype13/meeting-guard/REVIEW.md`).**
+  - **Why a kill.** Voxtype has no pre-meeting hook. Every graceful stop sends the buffered audio:
+    `meeting stop` writes `finalizing` and transcribes the tail; SIGTERM / `systemctl stop` run
+    `stop_meeting` too; `BindsTo=` the socket is a SIGTERM. Pause-then-stop happens to discard in 1.3.2
+    (`transcribe_track` returns early when not active) but is an accident, and triggers are only read
+    between chunks. SIGKILL sends nothing (buffers are in RAM with `retain_audio = false`) and isn't
+    queued. Cost: `Restart=on-failure` brings the daemon back after 5 s, the next start marks the
+    meeting interrupted (`voxtype meeting recover --discard <id>`). With auto-record and the call still
+    open the restarted daemon starts a meeting again every ~5 s; so a **second kill within 2 minutes
+    also stops `voxtype.service`** (gate C1, `halt_service()`): right after the SIGKILL the unit waits in
+    `activating/auto-restart` with `MainPID=0`, and `stop` then just cancels the restart (tested with a
+    transient unit that logs SIGTERM: nothing received, no restart). `stop` runs only with `MainPID`
+    0, since a live daemon would get SIGTERM and send the tail; otherwise it SIGKILLs the cgroup again
+    and gives up. It's also skipped once 2 s have passed since the kill (gate R1, monotonic clock,
+    `HALT_DEADLINE`): a restart slipping in between the MainPID read and the stop would get that
+    SIGTERM. A skip is logged, stamped `late` and notified ("couldn't be left stopped safely").
+    Voxtype then stays stopped (dictation too) until `systemctl --user start voxtype`. **The real
+    `voxtype.service` then reads `failed`** (ActiveState=failed, Result=signal: its last exit was the
+    SIGKILL), not `inactive` as the transient test unit did; it doesn't auto-restart and `start` works
+    (live test 2026-12-24). `voxtype_running` (bin/amd-npu) treats anything but active/activating/
+    reloading as stopped, unless the pid file names a live voxtype of this account (a daemon outside
+    systemd). While stopped, status replaces "Voxtype dictates on the NPU" (or "on its CPU model")
+    with a note pointing at the halted line, or a red "Voxtype isn't running" when the guard didn't
+    stop it. Voxtype's state comes from one `is-active` batch with the two guard units in `status`,
+    and from the existing batch in `status --json` (`voxtypeRunning`).
+  - **Voxtype's "A meeting didn't finish" notice has a Finish button** (`meeting recover --finish`,
+    `src/meeting/recover/notify.rs`). After a kill before the first chunk there's nothing to send; with
+    `retain_audio = true` and a mid-meeting kill, Finish sends the kept chunk to whoever holds the port,
+    unguarded. The guard's notices, doctor and the README say: don't press Finish until doctor is
+    green; `voxtype meeting recover --discard <id>` instead.
+  - **Timing.** Capture opens, then `MeetingDaemon::new`, then `meeting_state` = `recording\n<id>`
+    (`src/daemon.rs` ~4366); the first chunk goes when the buffer reaches `chunk_duration_secs` (30 by
+    default, 5 minimum). Measured with the stub daemon: write -> kill decision median 45 ms, max 53 ms
+    through the real path unit with the service's sandbox (3 x 20 runs, AC power), 14 ms when the
+    guard is started directly; stub dead about 64 ms after the write (upper bound, polled).
+  - **Decision** (`evaluate()`): state missing/`idle` -> nothing; `recording`, `paused`, `finalizing`
+    -> active (finalizing is a send phase, but the send follows the state write at once,
+    `src/daemon.rs:4693` then `:4696`, so a kill ~45 ms later only races the tail: it may stop the
+    second request, rarely the first); anything else (empty, garbage,
+    >4 KB, not UTF-8, FIFO, unreadable) -> unknown, treated as active. Then the port (same rule as the
+    dictation guard, `/proc/net/tcp{,6}` unreadable -> `none`): `own` -> nothing. Then points-here:
+    `yes` for an http(s) endpoint on port 52625 whose host is a loopback (127/8, ::1), unspecified
+    (0.0.0.0, ::) or v4-mapped loopback (::ffff:127.x) literal, or not an IP literal at all
+    (localhost, a hosts-file name, the `127.1` shorthand, which `ipaddress` doesn't parse): a name
+    may resolve to loopback, and the sandboxed guard can't resolve names (gates F6 and R2). Any other
+    IP literal is another machine: `no`. A superset of the dictation guard's exact-URL rule (tested). `unknown` (treated
+    as yes) for missing/bad TOML or wrong types, and for a "no" that may not be the running daemon's
+    view: config mtime/ctime newer than the daemon's start (the earlier of its `/proc/<pid>/stat`
+    start time, taken before it read the config, and the `voxtype/pid` mtime; gate F7), daemon argv with
+    `-c`/`--config`, or an environment that sets `VOXTYPE_REMOTE_ENDPOINT` (overrides the file in
+    `src/config/load.rs`) or `XDG_CONFIG_HOME`, or that can't be checked. Kill iff state active/unknown,
+    owner `other`/`none`, points not `no`. Parse noise alone never kills; unknowns never open the port.
+    An unexpected exception -> `fail_closed()`: kill unless the port is `own`.
+  - **Daemon and kill.** PID from `voxtype/pid`, checked live, not a zombie, this UID, `Name: voxtype`;
+    if that fails, a `/proc` scan for this UID's `voxtype` processes with `daemon` in argv; the start
+    time (stat field 22) is recorded for each. `kill_exact()` (gate C2) opens a pidfd, re-checks
+    start time, UID and name, then `signal.pidfd_send_signal(SIGKILL)`, so a reused PID is never
+    signalled (checked `os.kill` only if pidfds are unavailable). Then `systemctl --user kill
+    --signal=SIGKILL voxtype.service` (whole cgroup: the OSD children too). `pidfd_open` and
+    `pidfd_send_signal` are in `@system-service` (`@process`); the `MG_SYSTEMD` test asserts the pidfd
+    path ran inside the sandbox. `systemctl kill` exits 0 for an active unit even with no processes
+    and 1 for a missing unit, so death is checked in `/proc` (0.5 s). No daemon and the unit not active
+    -> "nothing recording" (a leftover state from a dead daemon), logged, no notice. The guard never
+    writes Voxtype's files: the daemon's own stale-meeting cleanup resets `meeting_state` on start.
+  - **Sandbox.** `/proc/<pid>/environ` of the daemon is EACCES inside the service's sandbox (tested,
+    also without `PrivateUsers=`: user units get an implicit user namespace), so `daemon_env()` asks
+    `systemctl --user show voxtype.service -p Environment -p EnvironmentFiles -p UnsetEnvironment`
+    (plus the manager environment, which the guard shares) and only on the rare "file says no" path.
+    Tested in a transient unit with the same settings: `/proc/net/tcp` shows our UID, `status`,
+    `cmdline`, `cgroup` readable, `os.kill` and `systemctl --user kill` work, session bus reachable.
+    The only writable place is its own `RuntimeDirectory=amd-npu-meeting-guard` (mode 0700,
+    `RuntimeDirectoryPreserve=yes` so the stamp survives between runs; gate F8: `ReadWritePaths=` can't
+    name a file that may not exist yet); `%t` and home are read-only (tested). Without
+    `XDG_RUNTIME_DIR` the guard exits instead of using `/tmp` (gate F4). `systemd-analyze security
+    --offline` 1.3. Never `PrivateNetwork=` or `ProcSubset=pid` (they hide the listeners).
+  - **systemd path-unit facts (systemd 262, tested with transient units on temp paths).** `PathChanged`
+    fires on Voxtype's in-place `std::fs::write` (once, content complete), on a rename-replace, on
+    delete, and on first creation even when the folder appears in the same instant (it watches the
+    nearest existing parent). `PathModified` fires at the truncate too and the guard would read an empty
+    file: not used. **While the service runs, the path unit doesn't watch**: a second write 100 ms
+    into a 300 ms run was lost, so the guard re-reads `meeting_state` before exiting and checks again if
+    it changed (a few ms window remains between that read and systemd's re-watch). **The default start
+    limit (5 in 10 s) failed the path unit for good** on the sixth write: `StartLimitIntervalSec=0`.
+  - **Rolling back** to 0.14.0 or earlier leaves the meeting-guard units enabled: harmless (the
+    script is still in `~/.local/share/amd-npu/` and only acts in a meeting with the port unsafe, and
+    0.14's `remove` deletes that folder, after which the oneshot just fails). To clean up:
+    `systemctl --user disable --now amd-npu-meeting-guard.path`, then delete
+    `~/.config/systemd/user/amd-npu-meeting-guard.{path,service}` and `systemctl --user daemon-reload`.
+  - **Wiring.** `enable` installs both units and the script, `restart`s the path unit (a fresh watch
+    for an updated unit) and starts the service once (a meeting may already be running); `disable`
+    stops them before letting the socket go; `remove` deletes units, backups and the stamp.
+    `install_stale` compares the three files. The guard writes `%t/amd-npu-meeting-guard/last` ("<epoch>
+    <stopped|failed|halted|late> <other|none> <id or -> <notified epoch>"), used for the 60 s notice limit,
+    the 2-minute repeat rule and by `status` (shown for an hour, red while `halted` and Voxtype is still
+    stopped; every field regex-checked before arithmetic). `enable` prints what the guard does (gate C4). `status --json`:
+    `meetingGuard` = null (meetings off or Voxtype not pointing here), `active`, `off` or `blind`
+    (`state_file` disabled/none/off/false); one `systemctl is-active` call now covers the proxy,
+    socket, server and path unit. Doctor warns on `state_file` disabled and on `chunk_duration_secs`
+    under 15. Notices: at most one a minute, except "couldn't stop" and "Voxtype stopped", always shown.
+  - **Another account can make both guards refuse (gate F3, accepted).** It can bind `[::1]:52625` or a
+    v6-only `[::]:52625` while our socket holds `127.0.0.1:52625`; both guards then read "other": every
+    dictation is cancelled and every meeting start kills Voxtype. Denial of service only, fails
+    closed, and the bar shows PORT TAKEN.
+  - **Residual risks.** (1) Port lost mid-meeting: no write, no check; up to one chunk window goes out
+    (a later `finalizing` write does trigger the guard, which then races the tail). Add-on if wanted:
+    keep the guard alive during a meeting and recheck the port every 0.5 s. (2) Slow start: building
+    the meeting (an `ml` diarizer) longer than `chunk_duration_secs` means the first chunk follows the
+    state write by ~50 ms, a race with the guard. (3) CLI file paths (`meeting import`, `retranscribe`,
+    `recover --finish`, `voxtype transcribe <file>`) write no `meeting_state`. (4) `state_file`
+    disabled: no `meeting_state` at all. (5) A queued `meeting stop` processed with the start. (6) The
+    few-ms re-watch gap above, and a "file says no" check that trusts realtime clocks (a forward clock
+    step after the daemon started could hide a config edit made before the step). (7) Finish on
+    Voxtype's interrupted-meeting notice (above). Re-read the meeting code on every Voxtype
+    release (it changed a lot between 1.3.0 and 1.3.2). Only an authenticated transport (upstream:
+    Unix-socket endpoint) closes 1-4.
+  - **Testing.** Never start a real meeting, recording or daemon in tests, and never signal
+    `voxtype.service`. `tests/guard_harness.py` refuses every signal except to the stub daemons, lets
+    only those look like Voxtype (so the `/proc` scan can't find the real one) and renames the unit;
+    `tests/fakebin` comes first in PATH. Port ownership is injected through `PROC_NET` files, never read
+    from the real table in the kill tests. The live test with the owner stops the socket, like the
+    dictation guard's test (the lab's `voxtype13/meeting-guard/LIVE-TEST.md`).
 - **`enable` doesn't run `flm validate` while the server is up** (it opens the NPU from a second
   process). The running server proves driver, firmware and memlock; firmware comes from sysfs (`fw_version`, 0.14.0).
 - **Status paths must not open the NPU (0.14.0, power study 2026-10-27).** FastFlowLM 1.0.9 opens the NPU
@@ -277,7 +409,10 @@ because only NPU dictations are counted.
   top of the screen (0.78 → y 780 on a 1000 px high screen). The countdown goes 8 px above it, or
   below it if there's no room; for a corner position, or `[osd] enabled = false`, it takes Omarchy's
   OSD spot (`Style.space(67)` from the bottom). Only the bar instance on `Hyprland.focusedMonitor`
-  shows it.
+  shows it. 0.15.0: `height_px` is only the GTK4 overlay's; with Voxtype's Quickshell overlay (default
+  since 1.2.2) the card is 72 px, picked by reading `$XDG_RUNTIME_DIR/voxtype/osd_frontend`
+  (`Widget.qml:673`, `voxHeight` at :777). `top-center` with `top_margin` > 0.5 is mirrored like
+  Voxtype does: `y = H * (1 - f) - height`.
 - **Microphone (`Widget.qml`, 0.7.0):** Voxtype's `[audio] device = "default"` (also `pipewire`,
   `pulse`) follows the system default input at record time, so the card shows
   `Pipewire.defaultAudioSource` and the picker sets the default exactly like Omarchy's audio panel
@@ -340,8 +475,10 @@ because only NPU dictations are counted.
     52625 (**PORT TAKEN**). The card shows **Apply plugin update** when `install_stale`.
   - `status --json` used to crash when the proxy was stopped (variables were only set in that
     branch); fixed.
-  - The CLI exports `no_proxy` for 127.0.0.1, the probe uses `curl --noproxy '*'`, and `chat.py` uses
-    `ProxyHandler({})` and strips C0/C1 control characters from model output.
+  - The CLI exports `no_proxy` for 127.0.0.1, the probe uses `curl --noproxy '*'`, and `chat.py`
+    never uses a proxy (it used `ProxyHandler({})`; since the chat-ui work it opens a plain socket)
+    and strips C0/C1 control characters from model output (now also lone surrogates, U+2028/2029
+    and bidi overrides).
   - The card decodes the plugin path (`decodeURIComponent`) and quotes it twice for
     `omarchy-launch-floating-terminal-with-presentation`, which re-runs `"$*"` through `bash -c`.
 - **Driver wedge defence (0.9.0).** On 2026-10-09 a ROCm `llama-server` from another project
@@ -369,12 +506,24 @@ because only NPU dictations are counted.
     about 2.6 GB of RAM back with `qwen3.5:0.8b` loaded; resume takes 1.6 s, and the Voxtype config is
     byte-identical afterwards.
   - `TimeoutStopSec=15` on `amd-npu.service`, 5 on the proxy.
+  - **Released is not broken:** `status` prints no red lines for the stopped server or proxy and
+    `doctor` skips the live request (the socket still has to hold the port; `status` still exits 1).
+    A request on the socket starts the proxy, so it can show either way (which is why `cmd_status` calls
+    `server_up` once, after its `is-active` checks). `doctor` still fails when released and Voxtype
+    points at the NPU, since dictation is broken. A stale marker is checked for: with the server up,
+    status and doctor judge Voxtype and ping as usual; an enabled unit (`release` always disables it,
+    so a `resume` didn't finish) or a failed proxy is red. The card offers model loading and Test
+    dictation only while the server is up (`loadShown`, `testShown`), like the Embeddings switch.
+  - **Last dictation** is `journalctl --grep ... -n 1 --since=-30d` (`last_latency`): a fixed `-n 200`
+    tail lost it after a few Voxtype restarts. ~5 ms CPU, match or not (measured on ~800 entries).
   - `hide-npu` = `bwrap --dev-bind / / --tmpfs /dev/accel --tmpfs /sys/class/accel --die-with-parent`
     (`/dev/dri` and `/dev/kfd` stay).
   - **Test rule: never open `/dev/accel/accel0` from a second process to "test" any of this.** Fake the
     inputs instead (stub `ps`/`journalctl`, `NPU_NODE_GLOB` pointed at a temp file held by a `sleep`),
     as the 0.9.0 tests did.
-- **Waveform after monitor changes (0.9.1).** `voxtype-osd-gtk4` positions itself once, from the
+- **Waveform after monitor changes (0.9.1; GTK4 overlay and pre-1.2.2 only).** Voxtype's Quickshell
+  overlay (1.2.2+) makes one surface per output and re-places itself live, so the restart below matches
+  nothing there and is just a safety net. `voxtype-osd-gtk4` positions itself once, from the
   screen it started on. On 2026-10-11 it started with HDMI connected; after unplugging, the laptop
   screen (1280x800 logical at 320,1080) got the waveform at y 2024, off-screen. `Widget.qml` keeps a
   `screensSig` (each screen's name and size). A change, after a 3 s debounce and only on the widget
@@ -396,6 +545,102 @@ because only NPU dictations are counted.
   NPU. A pacman upgrade doesn't restart the running daemon: check
   `systemctl --user show voxtype -p ActiveEnterTimestamp` against the upgrade time before trusting
   "it still works".
+- **Voxtype 1.2.1 (checked 2026-11-12, voxtype-bin 1.2.1-2).** Our managed keys read the same
+  (`voxtype config get <key>` takes one key per call); dictation, the guard and doctor all passed
+  after a daemon restart. What's new that touches us:
+  - **Settings panel.** The daemon links `io.voxtype.settings` into `~/.config/omarchy/plugins` on
+    start (opt out: `[omarchy] link_settings_plugin = false`; status: `voxtype setup omarchy --status`).
+    It edits every schema key through `voxtype config set`, including `whisper.mode`,
+    `remote_endpoint`, `remote_model` and `output.pre_recording_command`, so a user can undo our
+    setup from there. The card and doctor catch that as they do a hand edit. `config set` writes by
+    atomic replace, as `voxtype_cfg set` does, and the card's `FileView` follows it. The link logs
+    `PluginRegistry.setEnabled: unknown plugin io.voxtype.settings` and qmlscanner "outside of the
+    config folder" warnings: Voxtype's, not ours.
+  - **Meeting mode** (`voxtype meeting start`, `[meeting] enabled = false` by default) uses the same
+    transcriber (`create_transcriber` in `src/meeting/mod.rs`), so on our config it sends 30 s chunks
+    to 52625, the mic and loopback tracks separately. It never runs `pre_recording_command` (only
+    the push-to-talk and streaming starts in `src/daemon.rs` do), so **the dictation guard doesn't
+    cover meetings**; the meeting guard does (below). Each chunk also takes a turn on
+    the NPU like a dictation. Diarization (`simple`, or `ml` with an ONNX model) runs on the CPU,
+    and summaries go to Ollama or a remote API, not to us. Nothing to expose on the card; if a
+    user asks, the README says meetings are transcribed on the NPU too (see Voxtype 1.3.0).
+  - **Model upgrade offers** (`voxtype setup migrate --json`, read-only) are for local models only;
+    there were none on our remote config. Accepting one switches engine and model in one write;
+    untested whether that leaves remote mode alone, so run doctor after one.
+- **Voxtype 1.3.0 (checked 2026-11-21).** Findings from the validation round; the work, evidence and
+  reviews were kept outside this repo. All of it is handled in 0.15.0 unless noted.
+  - **Engine bypass.** A top-level `engine` other than whisper makes Voxtype ignore `[whisper]`
+    (also `VOXTYPE_ENGINE`, `transcribe --engine`, `record start --model <other engine's model>`;
+    `secondary_model` only works with the built-in hotkey; profiles can't bypass). A missing,
+    unknown or unreadable engine means whisper. So two predicates (`bin/amd-npu:294-316`):
+    `voxtype_points_here` = `[whisper]` sends to our URL, `voxtype_on_npu` = that and engine whisper.
+    The guard stays on `points_here` on purpose: with another engine a whisper `--model` override
+    still sends to 52625, so a guard no-op would open a hole (rejected). Also rejected: forcing
+    `[whisper] model = large-v3-turbo`, which breaks CPU-model mode (only base.en is local).
+    `enable` switches the engine with a consent line and saves it to `original-engine.json`;
+    `disable` restores it only if the engine is still whisper (`voxtype_engine_restore`, :341). It is restored only in the "endpoint is ours" branches of `voxtype_restore` (any loopback spelling of our port counts, `OUR_ENDPOINT_RE`); when the user re-pointed `[whisper]`, the saved engine is dropped with a note, like the rest of the group. `enable` prints its NPU claims late (`ok_later`/`flush_later`) so a dropped guard (`enable_stop_if_guard_dropped`) is never preceded by a green line.
+    `voxtype_cfg` handles top-level keys with `VOX_SECTION=.` (insert before the first `[table]`; a
+    key appended after a table lands inside it and Voxtype ignores it). `status --json` has `onNpu`
+    and `engine`; the card uses `onNpu`, which also fixes it showing READY for any remote server.
+  - **Config salvage.** Voxtype loads each top-level table separately; any serde failure (wrong
+    type, unknown enum value, also in `[output.notification]`) resets that whole table to defaults.
+    Unknown keys are fine, syntax errors are fatal. A bad `[output]` drops `pre_recording_command`
+    while `[whisper]` still sends to 52625, and `guard_installed` (file only, on purpose: making it
+    effective-aware would make "Apply plugin update" loop) still says yes. `guard_effective` asks
+    `RUST_LOG=off voxtype -q -c "$VOXTYPE_CONFIG" config get output.pre_recording_command`: 1.3 logs
+    its WARN lines to **stdout**, so without both flags another dropped section breaks the match.
+    `null` = dropped (`guardIgnored`), failure or empty output = unknown (never red). The answer is
+    cached in `$XDG_RUNTIME_DIR/amd-npu-guard-effective` as `<yes|no|unknown> <ident>` (`guard_effective_set`,
+    `bin/amd-npu:527`). `ident` is the stat identity (dev.ino.size.mtime_ns.ctime_ns) of the config's real
+    path and of the voxtype binary, taken by `vox_cache_load`'s Python run (`shutil.which`, no extra fork):
+    an `mtime -nt` test missed `cp -p` restores, package upgrades (mtime kept) and sandbox runs with a
+    temp config but the real runtime dir. No ident (cache not loaded, e.g. right after a `set`) means no
+    cache. A timeout (`timeout 3`) is remembered as `timeout@<epoch>` and read as unknown for 60 s, then asked again; an old Voxtype's failure is (`unknown`), so it isn't
+    exec'd every 5 s. There is no
+    `config validate`. `config get` uses the same loader as the daemon. `voxtype config set` refuses
+    bad values (rc 2) but replaces a symlinked config with a regular file, so we never shell out to
+    it. Hand edits and upgrades are the risk.
+  - **Guard speed.** `voxtype record cancel` blocks ~2 s: the CLI waits for the daemon to
+    acknowledge, and the daemon is blocked awaiting our hook (`CANCEL_ACK_TIMEOUT` 2 s, hooks have no
+    timeout). `lib/dictation-guard.py:70-97` now starts the cancel without waiting and polls for
+    `$XDG_RUNTIME_DIR/voxtype/cancel` (10 ms steps, up to 1 s): the trigger file on disk is what makes
+    the cancel win over a queued stop, so don't fire and forget. Idle ~50 ms instead of 2.08 s.
+    `notify-send` has `timeout=2`. Voxtype's own "hook failed" notice is late and misworded.
+  - **`-c` and temp daemons.** `-c <missing file>` silently gives built-in defaults (an item-4 test
+    ran on defaults and transcribed on the CPU, nothing sent). The CLI and the daemon resolve `-c`
+    separately, and temp daemons share `$XDG_RUNTIME_DIR/voxtype`. The guard reads the real config,
+    never `-c`. Don't test with a temp config unless the file exists.
+  - **Meetings** (`src/meeting/mod.rs:1073`): chunk transcription is synchronous and blocks the
+    daemon's main loop, so push-to-talk started 6 s late (the start was lost) and SIGTERM is ignored
+    while finalizing. The state file stays `idle` (read `meeting_state` or `status --extended`), so the
+    card is honest but blind. `dictationWaiting` fires for meeting chunks: one waited 52 s behind a
+    53 s answer, no loss; a wait over ~177 s fails a chunk. Two requests per 30 s, ~7.3 s of NPU time.
+    `meeting start` downloads GTCRN (536 KB) even with `echo_cancel = disabled`. `meeting_state` can
+    stay `finalizing` after a killed daemon. The doctor/status warning (`meeting.enabled`) doesn't set
+    `ready=1`.
+  - **eager / streaming / VAD.** `eager_processing`: 3 requests per 12 s (at +5 s, +10 s and the
+    tail), 6.75 s of NPU time vs 2.77 s, a failed chunk is dropped without notice or failed-audio, no
+    in-flight cap (the proxy returns 503 past `MAX_REQUESTS` 16); doctor notes it when on.
+    `streaming` does nothing on the NPU; in CPU-model mode the state file reads `streaming` (the card
+    counts it as recording, `Widget.qml:98`). VAD: the Energy fallback works and silence sends 0
+    requests, but noise passes (floor 0.001) and can hallucinate; `voxtype doctor` shows an ERROR
+    anyway (`backend = "energy"` silences it). Whether FastFlowLM honours `language` is open (needs a
+    non-English clip).
+  - **Quickshell overlay (default since 1.2.2).** Supervised child is `qs`; never match
+    `voxtype-osd-qui` (the theme follower, which nothing respawns), and `pkill -x voxtype-osd-gtk`
+    matches nothing. `osd_frontend` in the runtime dir names the frontend; the compact card is 72 px
+    whatever `height_px` says. Measured at scale 1 and 1.25: the countdown sits 8 px above, as
+    computed. The chip ("whisper · base.en", the local model key, not the NPU model) draws inside the
+    countdown card's bottom padding for ~1.8 s at each start. Cosmetic; no clearance added. The OSD
+    child can outlive the daemon.
+  - **Restore group rule** (`voxtype_restore`, :425). `[whisper]` mode, backend, endpoint, model and
+    timeout restore as one group, and only if the file's `remote_endpoint` is still on our port (any loopback spelling: `OUR_ENDPOINT_RE`, 127.0.0.1, localhost or [::1] on port 52625, trailing slash allowed);
+    otherwise it's left alone and the saved originals are dropped. Keys the user changed after enable
+    (current is neither ours nor the original) are named; "ours" for mode is `local` when
+    `$VOX_EXCLUSIVE` exists. Not done yet: `disable`/`enable` restart Voxtype twice (one is enough),
+    and our own endpoint can be recorded as the "original" (old installs hold `mode local` plus our
+    endpoint). The card follows `voxtype config set` edits live; whether the daemon applies a new
+    `max_duration_secs` without a restart is untested.
 - **F9 toggle (0.11.0).** `hypr/amd-npu-f9-toggle.lua` (`hl.unbind("F9")` + `o.bind("F9", …,
   "voxtype record toggle")`) is copied to `~/.local/state/omarchy/toggles/hypr/`, which Omarchy's
   `default/hypr/toggles.lua` loads after the defaults and the user's bindings (the
@@ -444,8 +689,68 @@ because only NPU dictations are counted.
   the warning state, temporarily lower `max_duration_secs` in the file. The card re-reads it, but
   the running daemon keeps its old limit until restarted, so it won't auto-stop and type. To test
   placement, add a temporary `[osd]` block (`top_margin = 0.5`; `position = "top-center"` with
-  `top_margin = 0.05`; `position = "bottom-right"`), restart Voxtype, then `record start` and
+  `top_margin = 0.05`; `top_margin = 0.85` with `position = "top-center"`, the mirrored case;
+  `position = "bottom-right"`), restart Voxtype, then `record start` and
   `cancel`, and restore the file.
+- **Terminal chat (`lib/chat.py`, branch `chat-ui`, design and numbers in `docs/chat-ui-notes.md`).**
+  - Output modes: a terminal gets wrapping, colours and animations; `TERM=dumb` gets wrapping only,
+    with no escape codes; a pipe gets the text unchanged. `AMD_NPU_CHAT_ANIM=0` or `--no-anim`
+    (`amd-npu chat --no-anim` passes it on) turns the animations off. `NO_COLOR` drops colours but
+    keeps bold and dim.
+  - Wrapping is done by the chat, never the terminal. The last column stays empty, so the terminal
+    never soft-wraps and the counted column is always right. A word is printed at once and moved
+    to the next line if it reaches the edge, so wrapping never delays text. Columns come from
+    `unicodedata` (wide = 2, combining = 0, U+FE0F = 1 because grapheme-aware terminals widen the
+    emoji before it); there is no wcwidth in the standard library. The tests' terminal
+    (`tests/vt.py`) has its own hand-written width table, so a width bug in the chat shows up there.
+    Indents are capped (`_cap`) so a wide character always fits; terminals of any width work.
+  - Only the current row is ever redrawn. Words settle from the accent colour as whole words
+    (never mid-word; the word still arriving waits for the 0.8 s stall, because at 6 to 7 tok/s
+    its pieces are ~156 ms apart, longer than FADE); they are recoloured in place with `CSI n D` only when every character
+    involved is in `_width_safe` (ASCII to Latin Extended, CJK, Hangul), otherwise the row is
+    redrawn from `\r`. Spaces are never "new"; a combining mark is redrawn with the character it
+    sits on.
+  - **During an answer the input terminal's ECHO is off** (`Term.quiet`/`loud`, ISIG kept) and
+    SIGTSTP is ignored. Keys typed meanwhile wait in the tty and reach readline at the next prompt
+    (Enter sends them then); before this, they landed in the middle of the text. With the echo
+    off, Ctrl+C prints no `^C` either (that once doubled letters on the real NPU); the row is still
+    redrawn from `\r` when stdin isn't the terminal. SIGTERM, SIGHUP and SIGQUIT exit through
+    `sys.exit(128 + n)`, so the finally blocks restore the echo, the cursor and the colours;
+    `main()` also restores them on any exit (not after `kill -9`: then `stty sane` or `reset`).
+    Test with a pty: `tcgetattr(master)[3] & ECHO`.
+  - Resizes: a SIGWINCH handler that only sets a flag, installed **before** `import readline`.
+    Readline's C handler chains to whatever was installed when it loaded, so the order keeps both
+    working. Installed after, it would replace readline's, and the input line would stop
+    following resizes. Don't call `os.get_terminal_size` per token: it measured about 29 µs on a pty.
+  - Streaming is a plain socket in the main thread (`Stream`): `poll()` when an animation frame is
+    due, otherwise a blocking `recv()` with the old 600 s timeout; no threads. It sends
+    `Host: 127.0.0.1:52625`, which the proxy's Host check needs, and never uses an environment
+    proxy. The parser (`Reply`, no socket, unit-tested byte by byte) accepts chunked bodies
+    (sizes `^[0-9A-Fa-f]{1,8}$`, CRLF checked), Content-Length (ASCII digits only) or
+    read-to-close, skips 1xx answers, and caps headers at 64 KiB, an unfinished line and a JSON
+    error body at 1 MiB. Anything malformed, cut short or too big ends the answer with
+    "request failed: ...", never silently as a normal end. Events that aren't the expected
+    shapes (non-dict chunks, choices, deltas, non-string text, a non-dict usage, deep nesting) are
+    skipped, and `ask()` catches any exception, so no answer can crash the chat.
+  - Errors it shows: HTTP status plus `error.message`; FastFlowLM 1.0.9's plain JSON errors with
+    HTTP 200 (for example "Max length reached!" when prefill fails); an error chunk mid-stream
+    (`ModelRequestError`). Speeds come from the final chunk's `usage`, which FastFlowLM sends
+    without `stream_options`.
+  - Theme: `${XDG_STATE_HOME:-~/.local/state}/omarchy/current/theme/colors.toml` (what
+    `omarchy-theme-color` and the shell read), only `#rrggbb` values, `omarchy-theme-color`'s
+    fallbacks, re-read when its stat changes (once per message).
+  - Theme file: opened `O_NONBLOCK`, read only if it is a regular file of at most 64 KiB, parsed
+    with `tomllib.loads` under `except Exception` (FIFOs, `/dev/zero`, deep nesting all mean no
+    theme).
+  - Testing: `python3 -I tests/test_chat.py` (39 tests, about 40 s); watch it with
+    `python3 -I tests/demo.py`.
+    Never point tests at 52625. On the Z13 at 6.4 to 6.8 tok/s (gemma4-it:12b, shared) it used
+    0.22 s of CPU per 1000 tokens and about 1.2 writes per token.
+  - Screenshots of a test terminal: open it with its own app id and a runtime rule, for example
+    `hyprctl eval 'hl.window_rule({ name = "x", match = { class = "^x$" }, float = true,
+    no_initial_focus = true, size = "600 640", move = "1300 60" })'`, so it doesn't take focus.
+    Disable the rule afterwards with `enabled = false`. Stop capturing before the window closes:
+    `grim -g` keeps capturing whatever is behind it.
 - **`lib/proxy.py` runs from `~/.local/share/amd-npu/`**, not the repo: re-run `amd-npu enable` after
   changing it.
 

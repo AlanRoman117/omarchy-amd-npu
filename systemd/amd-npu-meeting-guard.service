@@ -1,0 +1,45 @@
+[Unit]
+Description=AMD NPU meeting guard: stop a Voxtype meeting if port 52625 isn't this account's
+Documentation=https://github.com/AlanRoman117/omarchy-amd-npu
+# Started by amd-npu-meeting-guard.path at every write of Voxtype's meeting_state. Without this, the
+# default start limit (5 starts in 10 s) fails the service and, with it, the path unit for good:
+# the guard would stop watching after a burst of meeting events (seen in testing).
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/share/amd-npu/meeting-guard.py
+TimeoutStartSec=15
+# It reads Voxtype's config and runtime files, /proc/net/tcp and this account's /proc entries,
+# kills Voxtype (a pidfd, then `systemctl --user kill`; after a repeat `systemctl --user stop`) and
+# sends a notification. Its only writable place is its own %t/amd-npu-meeting-guard/ (the stamp
+# file "last"), kept between runs. No network: it only needs AF_UNIX (systemd and D-Bus).
+# Not PrivateNetwork= (a private namespace would show an empty /proc/net/tcp) and not
+# ProcSubset=pid (that hides /proc/net).
+RuntimeDirectory=amd-npu-meeting-guard
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+PrivateUsers=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+ProtectProc=invisible

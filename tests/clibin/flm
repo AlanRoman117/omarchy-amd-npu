@@ -1,0 +1,4 @@
+#!/bin/sh
+# Test stand-in for FastFlowLM: no models, never opens the NPU.
+[ "$1" = list ] && { echo '{"models": []}'; exit 0; }
+exit 1

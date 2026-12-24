@@ -1,0 +1,4 @@
+#!/bin/sh
+# Test stand-in for notify-send: logs the notice instead of showing it.
+[ -n "$FAKE_LOG" ] && printf 'notify-send %s\n' "$*" >>"$FAKE_LOG"
+exit 0

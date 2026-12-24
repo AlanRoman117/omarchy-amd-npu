@@ -55,6 +55,9 @@ Panel {
   property real voxOsdTopMargin: 0.85
   property int voxOsdHeight: 48
   property int voxOsdMargin: 24
+  // Which overlay Voxtype 1.3 draws its waveform with ("quickshell" or "gtk4"), from
+  // $XDG_RUNTIME_DIR/voxtype/osd_frontend; empty when the file isn't there.
+  property string voxOsdFrontend: ""
   // Voxtype's [audio] device. "default" (and the pipewire/pulse ALSA plugins)
   // follow the system default input at record time; anything else locks
   // dictation to that ALSA device.
@@ -91,7 +94,8 @@ Panel {
   // Input list for the picker: a snapshot taken while the card is open, never
   // bound to the live node list (rebuilding from it has crashed Quickshell).
   property var micInputs: []
-  readonly property bool recording: recState === "recording"
+  // "streaming" is the CPU-model mode with whisper.streaming = true; it records like "recording".
+  readonly property bool recording: recState === "recording" || recState === "streaming"
   readonly property bool recWarn: recording && recRemaining <= 15
   // The NPU driver is stuck (a thread asleep in it, or a driver crash in this boot's kernel log):
   // nothing may start or stop on the NPU until a reboot.
@@ -102,10 +106,13 @@ Panel {
   // (where Voxtype draws its waveform) shows the countdown.
   readonly property var barScreen: button.QsWindow.window ? button.QsWindow.window.screen : null
 
-  // Voxtype's waveform overlay works out its position once, from the screen it started on, so after
-  // a monitor is plugged in or unplugged it can end up off-screen. When the screens change, its
-  // overlay process is restarted (the Voxtype daemon starts a new one within about a second), only
-  // while Voxtype is idle, and by one widget instance only.
+  // GTK4 waveform overlay only: it works out its position once, from the screen it started on, so
+  // after a monitor is plugged in or unplugged it can end up off-screen. When the screens change,
+  // its process is restarted (the Voxtype daemon starts a new one within about a second), only
+  // while Voxtype is idle, and by one widget instance only. This is a safety net: Voxtype 1.2.2+
+  // defaults to the Quickshell overlay, which makes one surface per output and re-places itself
+  // live, so the restart matches nothing there. Never match voxtype-osd-qui (the theme follower,
+  // which nothing respawns); the supervised child is qs.
   readonly property string screensSig: Quickshell.screens.map(function(s) { return s.name + ":" + s.width + "x" + s.height }).join(",")
   property string screensBaseline: ""
   property bool osdRestartPending: false
@@ -121,8 +128,23 @@ Panel {
   readonly property string cli: decodeURIComponent(Qt.resolvedUrl("bin/amd-npu").toString().replace("file://", ""))
   readonly property var llm: info.llm || null
   readonly property var downloaded: info.downloaded || []
+  // Loading needs the NPU server up. A load or unload restarts it, so the controls (and their
+  // "Loading..." label) stay while one of those runs.
+  readonly property bool loadShown: status === "ready" || busy === "load" || busy === "unload"
+  // A dictation test needs the server too; kept while one is running.
+  readonly property bool testShown: status === "ready" || testingNpu
   readonly property bool exclusive: info.mode === "exclusive"
-  readonly property bool onNpu: info.backend === "remote" && info.service === "active" && !exclusive
+  // Voxtype sends its audio to our NPU server. A stale CLI doesn't send info.onNpu; it only says
+  // "remote", which then stands in for it.
+  readonly property bool backendNpu: info.onNpu === undefined ? info.backend === "remote" : !!info.onNpu
+  readonly property bool onNpu: backendNpu && info.service === "active" && !exclusive
+  // Voxtype's daemon isn't running (voxtype.service failed or inactive, e.g. after the meeting guard
+  // stopped it). Only when the CLI says so (voxtypeRunning) and Voxtype is set up (backend not "-").
+  readonly property bool voxStopped: info.voxtypeRunning === false && !!info.backend && info.backend !== "-"
+  // bin/amd-npu's meetingGuard: null when there's nothing to guard (meetings off, or Voxtype doesn't
+  // send here); "off" (the path unit isn't running) and "blind" (state_file disabled) only while
+  // Voxtype's meetings are on.
+  readonly property bool meetingGuardDown: info.meetingGuard === "off" || info.meetingGuard === "blind"
   // "foreign": another account listens where 127.0.0.1:52625 traffic would go (loopback, 0.0.0.0,
   // ::, ::1 or ::ffff:127.0.0.1; port hex CD91). It would receive the audio and choose the text
   // Voxtype types, so this is checked before anything talks to it.
@@ -183,7 +205,7 @@ Panel {
     var held = gb(info.npuMb) + " NPU + " + gb(info.rssMb)
     if (exclusive && llm) return "On: " + llm.name + " has the NPU alone (" + held + "); dictation on the CPU"
     if (llm) return "On: dictation + " + llm.name + " (" + held + ")"
-    if (!onNpu) return "On: Whisper (" + held + "); Voxtype uses its CPU model"
+    if (!onNpu) return "On: Whisper (" + held + "); " + dictationElsewhere()
     return "On: dictation (" + held + ")"
   }
 
@@ -253,10 +275,15 @@ Panel {
     if (busy === "embedOff") return "UNLOADING EMBEDDINGS..."
     if (released) return "RELEASED"
     if (status !== "ready") return "STOPPED"
+    if (voxStopped) return "VOXTYPE STOPPED"
     if (exclusive) return "LLM ONLY"
-    if (llm && info.backend === "remote") return "READY + LLM"
-    if (info.backend === "remote") return "READY"
-    return "LOCAL MODEL"
+    if (info.guardIgnored === true) return "GUARD OFF"
+    if (llm && backendNpu) return "READY + LLM"
+    if (backendNpu) return "READY"
+    var eng = otherEngine()
+    if (eng !== "") return eng.toUpperCase()
+    if (info.backend === "remote") return "OTHER SERVER"
+    return "CPU MODEL"
   }
 
   function setupText() {
@@ -300,9 +327,32 @@ Panel {
     return "Loads " + embedName + " (~0.6 GB) for apps that search by meaning."
   }
 
+  // Voxtype's engine names as the product spells them.
+  readonly property var engineNames: ({
+    parakeet: "Parakeet", moonshine: "Moonshine", sensevoice: "SenseVoice", paraformer: "Paraformer",
+    dolphin: "Dolphin", omnilingual: "Omnilingual", cohere: "Cohere", gguf: "GGUF", openvino: "OpenVINO", soniox: "Soniox"
+  })
+  // The engine when it is not Whisper (Voxtype ignores [whisper] then), else "".
+  function otherEngine() {
+    var eng = String(info.engine || "")
+    if (eng === "" || eng === "whisper") return ""
+    return engineNames[eng] || eng
+  }
+
+  // Where dictation goes when it is not the NPU, for the switch's subtitle.
+  function dictationElsewhere() {
+    var eng = otherEngine()
+    if (eng !== "") return "Voxtype uses its " + eng + " engine"
+    if (info.backend === "remote" && !backendNpu) return "Voxtype uses another server"
+    return "Voxtype uses its CPU model"
+  }
+
   function backendText() {
-    if (info.backend === "remote") return "NPU"
     if (info.backend === "-" || info.backend === undefined) return "not set up"
+    var eng = otherEngine()
+    if (eng !== "") return eng
+    if (backendNpu) return "NPU"
+    if (info.backend === "remote") return "Other server"
     return "CPU model"
   }
 
@@ -397,7 +447,8 @@ Panel {
     var state = String(data.alt || data["class"] || "idle")
     if (state === recState) return
     recState = state
-    if (state === "recording") {
+    if (state === "recording" || state === "streaming") {
+      osdFrontendFile.reload()
       recStartMs = Date.now()
       micSilent = false
       peakArmTimer.restart()
@@ -624,6 +675,18 @@ Panel {
     onLoadFailed: root.parseVoxtypeConfig("")
   }
 
+  // The file may be created after the shell started (Voxtype writes it when it starts the overlay),
+  // so it is read again whenever a recording begins.
+  FileView {
+    id: osdFrontendFile
+    path: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/voxtype/osd_frontend"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: root.voxOsdFrontend = String(text()).trim()
+    onLoadFailed: root.voxOsdFrontend = ""
+  }
+
   Timer {
     id: osdDebounce
     interval: 3000
@@ -653,7 +716,8 @@ Panel {
     id: screensSaveProc
   }
 
-  // The overlay's process name is truncated to 15 characters by the kernel ("voxtype-osd-gtk4").
+  // The GTK4 overlay's process name is truncated to 15 characters by the kernel ("voxtype-osd-gtk4").
+  // Matches nothing under the Quickshell overlay, which is fine.
   Process {
     id: osdRestartProc
     command: ["sh", "-c", "pkill -TERM -u \"$(id -u)\" -x voxtype-osd-gtk"]
@@ -717,7 +781,8 @@ Panel {
     voxEnabled: root.voxOsdEnabled
     voxPosition: root.voxOsdPosition
     voxTopMargin: root.voxOsdTopMargin
-    voxHeight: root.voxOsdHeight
+    // The Quickshell compact card is 72 px whatever height_px says; GTK4 uses height_px.
+    voxHeight: root.voxOsdFrontend === "quickshell" ? 72 : root.voxOsdHeight
     voxMargin: root.voxOsdMargin
   }
 
@@ -741,13 +806,18 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.recording ? root.mmss(root.recRemaining) : "\udb81\ude1a"
-    slotSize: root.recording && !vertical ? Style.bar.iconSlot * 2.2 : Style.bar.iconSlot
-    fontSize: root.recording ? Style.font.caption : Style.bar.iconFont
+    text: "\udb81\ude1a"
+    // The shell scales `text` to icon size, so the countdown is a label (it widens
+    // the slot itself). A vertical bar has no room for it: icon only, still red.
+    labelText: root.recording && !vertical ? root.mmss(root.recRemaining) : ""
+    fontSize: root.recording ? Style.font.body : Style.bar.iconFont
     active: root.recWarn
     dimmed: root.status !== "ready" && !root.recording
     tooltipText: root.opened || root.recording ? "" : (root.status === "ready"
-      ? (root.llm ? "AMD NPU: dictation + " + root.llm.name : "AMD NPU: dictation ready")
+      ? (root.voxStopped ? "AMD NPU: Voxtype stopped"
+      : root.info.guardIgnored === true ? "AMD NPU: guard off"
+      : (!root.backendNpu && !root.exclusive && !root.released ? "AMD NPU: dictation not on the NPU"
+      : (root.llm ? "AMD NPU: dictation + " + root.llm.name : "AMD NPU: dictation ready")))
       : (root.stuck ? "AMD NPU: driver stuck, reboot needed" : (root.released ? "AMD NPU: released"
       : (root.setupMode ? "AMD NPU: not set up yet" : "AMD NPU server stopped"))))
     onPressed: function(b) { root.toggle() }
@@ -832,7 +902,7 @@ Panel {
               Text {
                 textFormat: Text.PlainText
                 text: root.statusCaption()
-                color: Qt.darker(root.bar.foreground, 1.4)
+                color: root.status === "ready" && (root.voxStopped || (!root.exclusive && root.info.guardIgnored === true)) ? Commons.Color.urgent : Qt.darker(root.bar.foreground, 1.4)
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
@@ -979,6 +1049,45 @@ Panel {
             width: parent.width
           }
 
+          // Voxtype ignores its [output] section, so the dictation guard is off, or will be at Voxtype's
+          // next restart. enable can't fix that, so it is a warning here and not a setup state.
+          Text {
+            visible: !root.setupMode && root.info.guardIgnored === true
+            textFormat: Text.PlainText
+            text: "Guard off: Voxtype ignores its [output] section (run amd-npu doctor)"
+            color: Commons.Color.urgent
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+            width: parent.width
+          }
+
+          // Voxtype's daemon isn't running: no dictation, no meetings (after a meeting-guard stop, or a crash).
+          Text {
+            visible: !root.setupMode && root.voxStopped
+            textFormat: Text.PlainText
+            text: "Voxtype isn't running: amd-npu doctor, then systemctl --user start voxtype"
+            color: Commons.Color.urgent
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+            width: parent.width
+          }
+
+          // Voxtype's meetings are on but the meeting guard can't protect them.
+          Text {
+            visible: !root.setupMode && root.meetingGuardDown
+            textFormat: Text.PlainText
+            text: root.info.meetingGuard === "blind"
+              ? "Meeting guard blind: Voxtype's state_file is disabled, so meetings aren't guarded (amd-npu doctor)"
+              : "Meeting guard off while Voxtype meetings are on: run amd-npu enable"
+            color: Commons.Color.urgent
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+            width: parent.width
+          }
+
           PanelSeparator { visible: !root.setupMode; foreground: root.bar.foreground }
 
           // ---------- Local model ----------
@@ -1073,9 +1182,9 @@ Panel {
               }
             }
 
-            // Released: nothing runs on the NPU
+            // Server stopped, disabled or released: nothing to load onto (as Embeddings does)
             Text {
-              visible: root.released
+              visible: !root.llm && !root.loadShown
               textFormat: Text.PlainText
               text: "Turn the NPU on to load a model."
               color: root.bar.foreground
@@ -1088,7 +1197,7 @@ Panel {
 
             // Not loaded, nothing downloaded
             Text {
-              visible: !root.llm && !root.released && root.downloaded.length === 0
+              visible: !root.llm && root.loadShown && root.downloaded.length === 0
               textFormat: Text.PlainText
               text: "No models downloaded yet. In a terminal: amd-npu models, then amd-npu pull qwen3.5:4b"
               color: root.bar.foreground
@@ -1101,7 +1210,7 @@ Panel {
 
             // Not loaded: pick a downloaded model, a mode, then load
             Column {
-              visible: !root.llm && !root.released && root.downloaded.length > 0
+              visible: !root.llm && root.loadShown && root.downloaded.length > 0
               width: parent.width
               spacing: Style.space(6)
 
@@ -1432,7 +1541,7 @@ Panel {
                 width: actionRow.cellWidth
                 iconText: "\uf130"
                 text: root.testingNpu ? "Testing..." : "Test dictation"
-                visible: !root.released
+                visible: root.testShown
                 fontSize: Style.font.bodySmall
                 foreground: root.bar.foreground
                 fontFamily: root.bar.fontFamily
@@ -1441,7 +1550,7 @@ Panel {
               }
 
               Button {
-                width: root.released ? actionRow.width : actionRow.cellWidth
+                width: root.testShown ? actionRow.cellWidth : actionRow.width
                 iconText: "\uf120"
                 text: "Full status"
                 fontSize: Style.font.bodySmall
@@ -1453,7 +1562,7 @@ Panel {
             }
 
             Text {
-              visible: root.npuTest !== ""
+              visible: root.npuTest !== "" && root.testShown
               textFormat: Text.PlainText
               text: root.npuTest
               color: root.npuTest.indexOf("OK") >= 0 ? root.bar.foreground : Commons.Color.urgent
