@@ -8,7 +8,7 @@ Put the **AMD XDNA2 NPU** in Ryzen AI laptops to work on Omarchy:
   the NPU to themselves. Use them from other apps (OpenAI and Ollama APIs) or a terminal chat.
 - **A bar card** in the style of Omarchy's own panels shows what's running and lets you switch.
 
-<p align="center"><img src="preview.png" width="900" alt="The AMD NPU card open from the bar: the NPU switch on for dictation, the local model picker, dictation details with the microphone list, F9 set to tap to toggle, the silence warning setting and the Embeddings switch; at the bottom, the dictation countdown naming the headset, above Voxtype's live waveform; in the bar, the chip showing 4:58"></p>
+<p align="center"><img src="preview.png" width="900" alt="The AMD NPU card open from the bar: the NPU switch on for dictation, the local model picker, dictation details with the microphone list, F9 set to tap to toggle, the silence warning setting and the Embeddings switch; at the bottom, the dictation countdown naming the built-in mic, above Voxtype's live waveform; in the bar, the chip showing 4:58"></p>
 
 Everything runs on [FastFlowLM](https://github.com/FastFlowLM/FastFlowLM). The CPU and iGPU stay free,
 so a big model in LM Studio on the GPU keeps its speed while the NPU works.
@@ -42,7 +42,8 @@ the NPU to keep the GPU free and the battery happy, the GPU when you're waiting 
 
 <p align="center"><a href="docs/screenshots/desktop-models.png"><img src="docs/screenshots/card-models.png" width="260" alt="The card's model list with seven downloaded models: Gemma 4 12B, E2B and E4B, the two Gemma 4 flash variants, Qwen 3.5 0.8B and 4B, with Share with Whisper / NPU only and Load gemma4-it:12b"></a></p>
 <p align="center"><sub>Everything downloaded during testing, in the card (click for the full screen). The flash variants
-come with the regular Gemma 4 E2B and E4B: they reuse the same files.</sub></p>
+come with the regular Gemma 4 E2B and E4B: they reuse the same files. Taken in an earlier theme;
+all of these models are still supported.</sub></p>
 
 ## Requirements
 
@@ -145,7 +146,7 @@ power panels:
 
 | Whisper only | Sharing with an LLM | LLM on the NPU alone | Released |
 |:---:|:---:|:---:|:---:|
-| <img src="docs/screenshots/card-whisper.png" width="200" alt="Card with Whisper only: NPU switch on showing what it holds, downloaded models (Gemma 4 12B and E4B, Qwen 3.5 4B) with Share / NPU only, the Context sizes and Load, dictation details, microphone, F9 mode, silence warning and the Embeddings switch"> | <img src="docs/screenshots/card-share.png" width="200" alt="Card with Gemma 4 E4B loaded next to Whisper at 128k context: model details, context, memory, API address, Test LLM, Chat and Unload; embeddings paused"> | <img src="docs/screenshots/card-exclusive.png" width="200" alt="Card with Gemma 4 12B on the NPU alone at its default 32k context: Share the NPU with dictation button, Voxtype on its CPU model, embeddings still paused"> | <img src="docs/screenshots/card-released.png" width="200" alt="Card with the NPU released: switch off, NPU and memory free, dictation on the CPU model, settings that need the NPU dimmed"> |
+| <img src="docs/screenshots/card-whisper.png" width="200" alt="Card with Whisper only: NPU switch on showing what it holds, the downloaded model (Gemma 4 12B) with Share / NPU only, the Context sizes and Load, dictation details, microphone, F9 mode, silence warning and the Embeddings switch"> | <img src="docs/screenshots/card-share.png" width="200" alt="Card with Gemma 4 12B loaded next to Whisper at 128k context: model details, context, memory, API address, Test LLM, Chat and Unload; embeddings paused"> | <img src="docs/screenshots/card-exclusive.png" width="200" alt="Card with Gemma 4 12B on the NPU alone at its default 32k context: Share the NPU with dictation button, Voxtype on its CPU model, embeddings still paused"> | <img src="docs/screenshots/card-released.png" width="200" alt="Card with the NPU released: switch off, NPU and memory free, dictation on the CPU model, settings that need the NPU dimmed"> |
 
 - **Header:** READY, READY + LLM, LLM ONLY, RELEASED, CPU MODEL (Voxtype on its CPU model), the other engine's name, OTHER SERVER, GUARD OFF or STOPPED, plus
   your last dictation time.
