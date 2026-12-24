@@ -43,8 +43,10 @@ MEETING_PATH="amd-npu-meeting-guard.path"
 MEETING_PATH_FILE="$CONFIG_HOME/systemd/user/$MEETING_PATH"
 MEETING_SVC="amd-npu-meeting-guard.service"
 MEETING_SVC_FILE="$CONFIG_HOME/systemd/user/$MEETING_SVC"
-# Written by meeting-guard.py when it acts: "<epoch> <stopped|failed> <other|none> <meeting id or -> <epoch>".
-MEETING_STAMP="${XDG_RUNTIME_DIR:-/tmp}/amd-npu-meeting-guard"
+# Written by meeting-guard.py when it acts, in the service's RuntimeDirectory=:
+# "<epoch> <stopped|failed|halted> <other|none> <meeting id or -> <epoch>" (halted: it stopped voxtype.service).
+MEETING_STAMP_DIR="${XDG_RUNTIME_DIR:-/tmp}/amd-npu-meeting-guard"
+MEETING_STAMP="$MEETING_STAMP_DIR/last"
 LEGACY_UNIT="flm-asr.service"
 STATE_DIR="$CONFIG_HOME/amd-npu"
 SERVER_ENV="$STATE_DIR/server.env"
@@ -683,10 +685,14 @@ install_stale() {
 # Starts (or restarts, so an updated unit's watch is set up afresh) the path unit, then runs the guard
 # once for a meeting that may already be running, since a path unit only reacts to changes.
 meeting_guard_on() {
+  echo "  The meeting guard ($MEETING_PATH) watches Voxtype's meeting state. If a Voxtype meeting"
+  echo "    starts while port $PORT isn't held by this account, it kills Voxtype at once, so the meeting"
+  echo "    audio isn't sent, and tells you; a second time within 2 minutes it leaves Voxtype stopped"
+  echo "    until you start it again. It changes none of Voxtype's settings. 'amd-npu disable' removes it."
   systemctl --user enable "$MEETING_PATH" >/dev/null 2>&1 || true
   if systemctl --user restart "$MEETING_PATH" >/dev/null 2>&1; then
     systemctl --user start "$MEETING_SVC" >/dev/null 2>&1 || true
-    ok "Meeting guard watching Voxtype's meetings ($MEETING_PATH)"
+    ok "Meeting guard on: a Voxtype meeting is killed at its start if port $PORT isn't this account's"
   else
     bad "The meeting guard didn't start (journalctl --user -u $MEETING_PATH)"
   fi
@@ -711,7 +717,7 @@ meeting_guard_last() {
   local epoch result owner id notified now
   read -r epoch result owner id notified <"$MEETING_STAMP" 2>/dev/null || true
   # The file is ours, but never let its contents reach arithmetic unchecked.
-  [[ $epoch =~ ^[0-9]{1,12}$ && $result =~ ^(stopped|failed)$ && $owner =~ ^(other|none)$ && $id =~ ^([A-Za-z0-9_-]{1,64}|-)$ ]] || return 0
+  [[ $epoch =~ ^[0-9]{1,12}$ && $result =~ ^(stopped|failed|halted)$ && $owner =~ ^(other|none)$ && $id =~ ^([A-Za-z0-9_-]{1,64}|-)$ ]] || return 0
   now=$(date +%s)
   (( now - 10#$epoch < 3600 )) || return 0
   echo "$(date -d "@$epoch" +%H:%M) $result $owner $id"
@@ -1261,8 +1267,11 @@ cmd_status() {
     if [[ -n $last ]]; then
       local -a lastf; read -r -a lastf <<<"$last"
       local why="nothing held port $PORT for this account"; [[ ${lastf[2]} == other ]] && why="another account held port $PORT"
+      local discard; discard="voxtype meeting recover --discard $([[ ${lastf[3]} == - ]] && echo '<id>' || echo "${lastf[3]}")"
       if [[ ${lastf[1]} == failed ]]; then bad "At ${lastf[0]} the meeting guard couldn't stop a Voxtype meeting ($why): journalctl --user -u $MEETING_SVC"; ready=1
-      else warn "At ${lastf[0]} the meeting guard stopped a Voxtype meeting ($why). Delete the leftover: voxtype meeting recover --discard $([[ ${lastf[3]} == - ]] && echo '<id>' || echo "${lastf[3]}") (not --finish: it sends the audio)"; fi
+      elif [[ ${lastf[1]} == halted ]] && ! systemctl --user is-active --quiet voxtype.service; then
+        bad "At ${lastf[0]} the meeting guard stopped Voxtype ($why, and a meeting started again after its restart). Voxtype stays stopped, dictation too: once this is green, run systemctl --user start voxtype. Delete the leftovers with $discard; don't press Finish on Voxtype's notice (it would send any kept audio)"; ready=1
+      else warn "At ${lastf[0]} the meeting guard stopped a Voxtype meeting ($why). Delete the leftover: $discard (not --finish, and don't press Finish on Voxtype's notice until this is green: it sends the kept audio)"; fi
     fi
     voxtype_on_npu && [[ $(voxtype_cfg get eager_processing) == true ]] &&
       note "Voxtype eager_processing is on: about one extra NPU request per 5 s while you talk, and a failed chunk silently drops that part of your text (set it to false)"
@@ -1678,7 +1687,8 @@ cmd_remove() {
   cmd_disable
   step "Remove"
   rm -f "$UNIT_FILE" "$PROXY_UNIT_FILE" "$PROXY_SOCKET_FILE" "$UNIT_FILE".bak.* "$PROXY_UNIT_FILE".bak.* "$PROXY_SOCKET_FILE".bak.*
-  rm -f "$MEETING_PATH_FILE" "$MEETING_SVC_FILE" "$MEETING_PATH_FILE".bak.* "$MEETING_SVC_FILE".bak.* "$MEETING_STAMP"
+  rm -f "$MEETING_PATH_FILE" "$MEETING_SVC_FILE" "$MEETING_PATH_FILE".bak.* "$MEETING_SVC_FILE".bak.*
+  rm -rf "$MEETING_STAMP_DIR"
   if [[ -f $F9_TOGGLE ]]; then
     rm -f "$F9_TOGGLE"
     hyprctl reload >/dev/null 2>&1 || true
