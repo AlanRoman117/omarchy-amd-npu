@@ -15,7 +15,8 @@ see `to-do.md`. Renamed from `omarchy-npu-dictation` in 0.2.0.
 | `CountdownOverlay.qml` | The dictation countdown: its own layer-shell window (namespace `amd-npu-countdown`) in Omarchy's OSD style, placed above Voxtype's waveform |
 | `Widget.qml` | Bar icon + popup card, built on Omarchy's `Panel` + `KeyboardPanel` (same pattern as `plugins/panels/power/Panel.qml`). IPC target `alanroman117.amd-npu`: `open`, `close`, `toggle`, `refresh`, `chat`. Chat opens a plain floating terminal (`xdg-terminal-exec --app-id=org.omarchy.terminal`), not `omarchy-launch-floating-terminal-with-presentation`, whose logo and "press any key" don't suit a chat |
 | `bin/amd-npu` | Setup, dictation and model commands (`amd-npu help`) |
-| `lib/chat.py` | Terminal chat, stdlib only (its own file because an interactive script can't read the terminal if its code comes in on stdin). Turns readline's bracketed paste back on (Python disables it), so a multi-line paste is one message; test with a pty sending `ESC[200~...ESC[201~` |
+| `lib/chat.py` | Terminal chat, stdlib only (its own file because an interactive script can't read the terminal if its code comes in on stdin). Turns readline's bracketed paste back on (Python disables it), so a multi-line paste is one message; test with a pty sending `ESC[200~...ESC[201~`. Word wrap, theme colours and animations: see "Terminal chat" below and `docs/chat-ui-notes.md` |
+| `tests/` | Chat tests, stdlib only, no NPU: `test_chat.py` (run `python3 -I tests/test_chat.py`), `fake_server.py` (FastFlowLM-shaped SSE on 127.0.0.1:47000-49000), `pty_chat.py` (the chat in a pty, rendered by `vt.py`), `bench_chat.py` (CPU, writes and bytes per token), `demo.py` (a scripted chat in your own terminal) |
 | `systemd/amd-npu.service` | FastFlowLM on `127.0.0.1:6669` (a browser "bad port"), `--cors 0`. Reads `%E/amd-npu/server.env` (`FLM_LLM`, `FLM_ASR`, `FLM_CTX`, `FLM_EMBED`); `%E` = `$XDG_CONFIG_HOME`, which FastFlowLM also uses. Sandboxed (0.8.0): `PrivateUsers`, read-only models dir, `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp`, `SystemCallFilter=@system-service`, empty capability set, `RestrictAddressFamilies`, `ProtectProc=invisible` and more; the server scores 1.8 and the proxy 1.6 (0.14.0 added `PrivateDevices=yes`) in `systemd-analyze --user security`. FastFlowLM writes nothing in `$HOME` at runtime. `Wants=` the proxy |
 | `lib/proxy.py` + `systemd/amd-npu-proxy.service` | The public API on `127.0.0.1:52625`. `enable` copies `proxy.py` to `~/.local/share/amd-npu/`. Default-deny: only the exact method+path pairs in `ROUTES` are forwarded (`/api/pull`, `/load`, `/api/cancel`, `/api/npu/status` are refused); non-plain targets (`%`, trailing `/`, absolute form) get 400 (Python itself collapses a leading `//`). Refuses foreign `Origin`/`Sec-Fetch-Site` (allowlist `AMD_NPU_ALLOWED_ORIGINS`, `*` ignored), bad `Host`, non-JSON bodies on JSON endpoints, models that aren't downloaded (JSON `model` and `name`; multipart must have at most one real `model` field), duplicate/negative/CL+TE lengths. Sets Content-Length itself, 60 s per whole request, 16 concurrent requests (taken after the request arrives), and authenticates every connection it opens to 6669 (0.12.1, HANCORE's second note on 3a5bff5): it connects first, then requires the server end of that exact TCP 4-tuple (local 127.0.0.1:6669, remote our ephemeral port, ESTABLISHED, exactly one) to be this UID in `/proc/net/tcp`, retrying ~50 ms while the accepted socket settles, and only then sends the request (`upstream_connection_owned`). The old 5 s cached listener check left a window where FastFlowLM could exit and another account bind 6669. No cache: ~1 ms per request. Refuses a JSON `backend` key (FastFlowLM 1.0.9). `PartOf=amd-npu.service`; since 0.12.0 it takes its listening socket from `amd-npu-proxy.socket` (fd 3) and binds itself only when started without it |
 | `systemd/amd-npu-proxy.socket` | Holds 127.0.0.1:52625 for this account (`WantedBy=sockets.target`) so the port is never free between proxy/server restarts or while released. `enable` migrates (stops the old proxy, `enable --now` the socket); `disable` lets it go |
@@ -427,8 +428,10 @@ because only NPU dictations are counted.
     52625 (**PORT TAKEN**). The card shows **Apply plugin update** when `install_stale`.
   - `status --json` used to crash when the proxy was stopped (variables were only set in that
     branch); fixed.
-  - The CLI exports `no_proxy` for 127.0.0.1, the probe uses `curl --noproxy '*'`, and `chat.py` uses
-    `ProxyHandler({})` and strips C0/C1 control characters from model output.
+  - The CLI exports `no_proxy` for 127.0.0.1, the probe uses `curl --noproxy '*'`, and `chat.py`
+    never uses a proxy (it used `ProxyHandler({})`; since the chat-ui work it opens a plain socket)
+    and strips C0/C1 control characters from model output (now also lone surrogates, U+2028/2029
+    and bidi overrides).
   - The card decodes the plugin path (`decodeURIComponent`) and quotes it twice for
     `omarchy-launch-floating-terminal-with-presentation`, which re-runs `"$*"` through `bash -c`.
 - **Driver wedge defence (0.9.0).** On 2026-10-09 a ROCm `llama-server` from another project
@@ -642,6 +645,65 @@ because only NPU dictations are counted.
   `top_margin = 0.05`; `top_margin = 0.85` with `position = "top-center"`, the mirrored case;
   `position = "bottom-right"`), restart Voxtype, then `record start` and
   `cancel`, and restore the file.
+- **Terminal chat (`lib/chat.py`, branch `chat-ui`, design and numbers in `docs/chat-ui-notes.md`).**
+  - Output modes: a terminal gets wrapping, colours and animations; `TERM=dumb` gets wrapping only,
+    with no escape codes; a pipe gets the text unchanged. `AMD_NPU_CHAT_ANIM=0` or `--no-anim`
+    (`amd-npu chat --no-anim` passes it on) turns the animations off. `NO_COLOR` drops colours but
+    keeps bold and dim.
+  - Wrapping is done by the chat, never the terminal. The last column stays empty, so the terminal
+    never soft-wraps and the counted column is always right. A word is printed at once and moved
+    to the next line if it reaches the edge, so wrapping never delays text. Columns come from
+    `unicodedata` (wide = 2, combining = 0, U+FE0F = 1 because grapheme-aware terminals widen the
+    emoji before it); there is no wcwidth in the standard library. The tests' terminal
+    (`tests/vt.py`) has its own hand-written width table, so a width bug in the chat shows up there.
+    Indents are capped (`_cap`) so a wide character always fits; terminals of any width work.
+  - Only the current row is ever redrawn. Words settle from the accent colour as whole words
+    (never mid-word; the word still arriving waits for the 0.8 s stall, because at 6 to 7 tok/s
+    its pieces are ~156 ms apart, longer than FADE); they are recoloured in place with `CSI n D` only when every character
+    involved is in `_width_safe` (ASCII to Latin Extended, CJK, Hangul), otherwise the row is
+    redrawn from `\r`. Spaces are never "new"; a combining mark is redrawn with the character it
+    sits on.
+  - **During an answer the input terminal's ECHO is off** (`Term.quiet`/`loud`, ISIG kept) and
+    SIGTSTP is ignored. Keys typed meanwhile wait in the tty and reach readline at the next prompt
+    (Enter sends them then); before this, they landed in the middle of the text. With the echo
+    off, Ctrl+C prints no `^C` either (that once doubled letters on the real NPU); the row is still
+    redrawn from `\r` when stdin isn't the terminal. SIGTERM, SIGHUP and SIGQUIT exit through
+    `sys.exit(128 + n)`, so the finally blocks restore the echo, the cursor and the colours;
+    `main()` also restores them on any exit (not after `kill -9`: then `stty sane` or `reset`).
+    Test with a pty: `tcgetattr(master)[3] & ECHO`.
+  - Resizes: a SIGWINCH handler that only sets a flag, installed **before** `import readline`.
+    Readline's C handler chains to whatever was installed when it loaded, so the order keeps both
+    working. Installed after, it would replace readline's, and the input line would stop
+    following resizes. Don't call `os.get_terminal_size` per token: it measured about 29 µs on a pty.
+  - Streaming is a plain socket in the main thread (`Stream`): `poll()` when an animation frame is
+    due, otherwise a blocking `recv()` with the old 600 s timeout; no threads. It sends
+    `Host: 127.0.0.1:52625`, which the proxy's Host check needs, and never uses an environment
+    proxy. The parser (`Reply`, no socket, unit-tested byte by byte) accepts chunked bodies
+    (sizes `^[0-9A-Fa-f]{1,8}$`, CRLF checked), Content-Length (ASCII digits only) or
+    read-to-close, skips 1xx answers, and caps headers at 64 KiB, an unfinished line and a JSON
+    error body at 1 MiB. Anything malformed, cut short or too big ends the answer with
+    "request failed: ...", never silently as a normal end. Events that aren't the expected
+    shapes (non-dict chunks, choices, deltas, non-string text, a non-dict usage, deep nesting) are
+    skipped, and `ask()` catches any exception, so no answer can crash the chat.
+  - Errors it shows: HTTP status plus `error.message`; FastFlowLM 1.0.9's plain JSON errors with
+    HTTP 200 (for example "Max length reached!" when prefill fails); an error chunk mid-stream
+    (`ModelRequestError`). Speeds come from the final chunk's `usage`, which FastFlowLM sends
+    without `stream_options`.
+  - Theme: `${XDG_STATE_HOME:-~/.local/state}/omarchy/current/theme/colors.toml` (what
+    `omarchy-theme-color` and the shell read), only `#rrggbb` values, `omarchy-theme-color`'s
+    fallbacks, re-read when its stat changes (once per message).
+  - Theme file: opened `O_NONBLOCK`, read only if it is a regular file of at most 64 KiB, parsed
+    with `tomllib.loads` under `except Exception` (FIFOs, `/dev/zero`, deep nesting all mean no
+    theme).
+  - Testing: `python3 -I tests/test_chat.py` (39 tests, about 40 s); watch it with
+    `python3 -I tests/demo.py`.
+    Never point tests at 52625. On the Z13 at 6.4 to 6.8 tok/s (gemma4-it:12b, shared) it used
+    0.22 s of CPU per 1000 tokens and about 1.2 writes per token.
+  - Screenshots of a test terminal: open it with its own app id and a runtime rule, for example
+    `hyprctl eval 'hl.window_rule({ name = "x", match = { class = "^x$" }, float = true,
+    no_initial_focus = true, size = "600 640", move = "1300 60" })'`, so it doesn't take focus.
+    Disable the rule afterwards with `enabled = false`. Stop capturing before the window closes:
+    `grim -g` keeps capturing whatever is behind it.
 - **`lib/proxy.py` runs from `~/.local/share/amd-npu/`**, not the repo: re-run `amd-npu enable` after
   changing it.
 

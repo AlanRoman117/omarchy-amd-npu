@@ -182,8 +182,16 @@ power panels:
 
 **Chat** opens a floating terminal with `amd-npu chat` for a quick question or a short summary:
 paste the text (newlines and all, it goes as one message) and ask. `/exit` or Ctrl+D closes the
-window. It's a local terminal client, so the browser protection below stays as it is. To open it
-from a key, bind `omarchy-shell alanroman117.amd-npu chat`.
+window. Answers wrap at word boundaries (also after you resize the window) in your Omarchy theme's
+colours. While the model reads your message, three dots pulse; then a cursor follows the text, and
+new words appear in the accent colour and settle. To turn the animations off, run
+`amd-npu chat --no-anim` or set `AMD_NPU_CHAT_ANIM=0` (on Omarchy, `hl.env("AMD_NPU_CHAT_ANIM", "0")`
+in `~/.config/hypr/hyprland.lua`, for windows opened after your next login). `NO_COLOR=1` drops the
+colours. Piped output is plain text: the header, the `you ›` prompts, the answers and the speed
+lines, with no colour codes. Keys you type during an answer don't show; they wait for the next
+prompt (Enter sends them then). Ctrl+Z is ignored while an answer streams. (If the chat is killed outright mid-answer, with
+`kill -9`, the terminal keeps typing hidden: `stty sane` or `reset` fixes it.) It's a local terminal client, so the browser protection
+below stays as it is. To open it from a key, bind `omarchy-shell alanroman117.amd-npu chat`.
 
 **While you hold F9**, a countdown shows how long you can keep talking before Voxtype's recording
 limit (`max_duration_secs`):
@@ -232,7 +240,7 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
 | `amd-npu pull <model>` | Download a model (asks first) |
 | `amd-npu load <model> [--exclusive] [--ctx N]` | Load next to Whisper, or alone with dictation on the CPU. `--ctx` is `-1` (model default) or 512 up to the model's own limit (the card's **Context** row); if the server won't start, the previous settings are restored |
 | `amd-npu unload` | Drop the model; Whisper only, dictation back on the NPU |
-| `amd-npu chat [model] [--think]` | Streaming terminal chat; a multi-line paste is one message (`/reset`, `/exit`, Ctrl+C stops an answer). FastFlowLM's flash models (`*-flash`) answer each message on its own |
+| `amd-npu chat [model] [--think] [--no-anim]` | Streaming terminal chat; a multi-line paste is one message (`/reset`, `/exit`, Ctrl+C stops an answer). FastFlowLM's flash models (`*-flash`) answer each message on its own. Answers wrap at word boundaries in your theme's colours; `--no-anim` (or `AMD_NPU_CHAT_ANIM=0`) turns the animations off, `NO_COLOR=1` the colours |
 | `amd-npu bench-llm [--raw]` | Measure the loaded model's generation speed |
 | `amd-npu embed on\|off\|status` | Load or drop the embedding model (`embed-gemma:300m`) next to Whisper; `/v1/embeddings` through the proxy. If the server won't start with it, the previous settings are restored |
 | `amd-npu release` | Frees the NPU and its memory (Whisper and any LLM); dictation uses Voxtype's CPU model; stays off across reboots |
