@@ -194,29 +194,48 @@ because only NPU dictations are counted.
     (`transcribe_track` returns early when not active) but is an accident, and triggers are only read
     between chunks. SIGKILL sends nothing (buffers are in RAM with `retain_audio = false`) and isn't
     queued. Cost: `Restart=on-failure` brings the daemon back after 5 s, the next start marks the
-    meeting interrupted (`voxtype meeting recover --discard <id>`). With auto-record, Voxtype may start
-    again and be killed again (rate-limited notices): noisy but closed.
+    meeting interrupted (`voxtype meeting recover --discard <id>`). With auto-record and the call still
+    open the restarted daemon starts a meeting again every ~5 s; so a **second kill within 2 minutes
+    also stops `voxtype.service`** (gate C1, `halt_service()`): right after the SIGKILL the unit waits in
+    `activating/auto-restart` with `MainPID=0`, and `stop` then just cancels the restart (tested with a
+    transient unit that logs SIGTERM: nothing received, no restart). `stop` runs only with `MainPID`
+    0, since a live daemon would get SIGTERM and send the tail; otherwise it SIGKILLs the cgroup again
+    and gives up. Voxtype then stays stopped (dictation too) until `systemctl --user start voxtype`.
+  - **Voxtype's "A meeting didn't finish" notice has a Finish button** (`meeting recover --finish`,
+    `src/meeting/recover/notify.rs`). After a kill before the first chunk there's nothing to send; with
+    `retain_audio = true` and a mid-meeting kill, Finish sends the kept chunk to whoever holds the port,
+    unguarded. The guard's notices, doctor and the README say: don't press Finish until doctor is
+    green; `voxtype meeting recover --discard <id>` instead.
   - **Timing.** Capture opens, then `MeetingDaemon::new`, then `meeting_state` = `recording\n<id>`
     (`src/daemon.rs` ~4366); the first chunk goes when the buffer reaches `chunk_duration_secs` (30 by
     default, 5 minimum). Measured with the stub daemon: write -> kill decision median 45 ms, max 53 ms
     through the real path unit with the service's sandbox (3 x 20 runs, AC power), 14 ms when the
     guard is started directly; stub dead about 64 ms after the write (upper bound, polled).
   - **Decision** (`evaluate()`): state missing/`idle` -> nothing; `recording`, `paused`, `finalizing`
-    -> active (finalizing is a send phase: killing stops the tail); anything else (empty, garbage,
+    -> active (finalizing is a send phase, but the send follows the state write at once,
+    `src/daemon.rs:4693` then `:4696`, so a kill ~45 ms later only races the tail: it may stop the
+    second request, rarely the first); anything else (empty, garbage,
     >4 KB, not UTF-8, FIFO, unreadable) -> unknown, treated as active. Then the port (same rule as the
     dictation guard, `/proc/net/tcp{,6}` unreadable -> `none`): `own` -> nothing. Then points-here:
-    `yes` for any http(s) loopback spelling of port 52625 (127.0.0.1, localhost, [::1], any case, with
-    a path), which is a superset of the dictation guard's exact-URL rule (tested). `unknown` (treated
+    `yes` for any http(s) endpoint on port 52625, whatever the host (127.0.0.1, localhost, [::1],
+    0.0.0.0, 127.1, a hosts-file name; gate F6: a real remote server on that port is very unlikely and
+    counting it only makes the guard check the port), a superset of the dictation guard's exact-URL
+    rule (tested). `unknown` (treated
     as yes) for missing/bad TOML or wrong types, and for a "no" that may not be the running daemon's
-    view: config mtime/ctime newer than `voxtype/pid` (written at every daemon start), daemon argv with
+    view: config mtime/ctime newer than the daemon's start (the earlier of its `/proc/<pid>/stat`
+    start time, taken before it read the config, and the `voxtype/pid` mtime; gate F7), daemon argv with
     `-c`/`--config`, or an environment that sets `VOXTYPE_REMOTE_ENDPOINT` (overrides the file in
     `src/config/load.rs`) or `XDG_CONFIG_HOME`, or that can't be checked. Kill iff state active/unknown,
     owner `other`/`none`, points not `no`. Parse noise alone never kills; unknowns never open the port.
     An unexpected exception -> `fail_closed()`: kill unless the port is `own`.
   - **Daemon and kill.** PID from `voxtype/pid`, checked live, not a zombie, this UID, `Name: voxtype`;
-    if that fails, a `/proc` scan for this UID's `voxtype` processes with `daemon` in argv. `os.kill`
-    SIGKILL first (no fork), then `systemctl --user kill --signal=SIGKILL voxtype.service` (whole
-    cgroup: the OSD children too). `systemctl kill` exits 0 for an active unit even with no processes
+    if that fails, a `/proc` scan for this UID's `voxtype` processes with `daemon` in argv; the start
+    time (stat field 22) is recorded for each. `kill_exact()` (gate C2) opens a pidfd, re-checks
+    start time, UID and name, then `signal.pidfd_send_signal(SIGKILL)`, so a reused PID is never
+    signalled (checked `os.kill` only if pidfds are unavailable). Then `systemctl --user kill
+    --signal=SIGKILL voxtype.service` (whole cgroup: the OSD children too). `pidfd_open` and
+    `pidfd_send_signal` are in `@system-service` (`@process`); the `MG_SYSTEMD` test asserts the pidfd
+    path ran inside the sandbox. `systemctl kill` exits 0 for an active unit even with no processes
     and 1 for a missing unit, so death is checked in `/proc` (0.5 s). No daemon and the unit not active
     -> "nothing recording" (a leftover state from a dead daemon), logged, no notice. The guard never
     writes Voxtype's files: the daemon's own stale-meeting cleanup resets `meeting_state` on start.
@@ -225,9 +244,12 @@ because only NPU dictations are counted.
     `systemctl --user show voxtype.service -p Environment -p EnvironmentFiles -p UnsetEnvironment`
     (plus the manager environment, which the guard shares) and only on the rare "file says no" path.
     Tested in a transient unit with the same settings: `/proc/net/tcp` shows our UID, `status`,
-    `cmdline`, `cgroup` readable, `os.kill` and `systemctl --user kill` work, `%t` writable, home not,
-    session bus reachable. `systemd-analyze security --offline` 1.3. Never `PrivateNetwork=` or
-    `ProcSubset=pid` (they hide the listeners).
+    `cmdline`, `cgroup` readable, `os.kill` and `systemctl --user kill` work, session bus reachable.
+    The only writable place is its own `RuntimeDirectory=amd-npu-meeting-guard` (mode 0700,
+    `RuntimeDirectoryPreserve=yes` so the stamp survives between runs; gate F8: `ReadWritePaths=` can't
+    name a file that may not exist yet); `%t` and home are read-only (tested). Without
+    `XDG_RUNTIME_DIR` the guard exits instead of using `/tmp` (gate F4). `systemd-analyze security
+    --offline` 1.3. Never `PrivateNetwork=` or `ProcSubset=pid` (they hide the listeners).
   - **systemd path-unit facts (systemd 262, tested with transient units on temp paths).** `PathChanged`
     fires on Voxtype's in-place `std::fs::write` (once, content complete), on a rename-replace, on
     delete, and on first creation even when the folder appears in the same instant (it watches the
@@ -239,13 +261,18 @@ because only NPU dictations are counted.
   - **Wiring.** `enable` installs both units and the script, `restart`s the path unit (a fresh watch
     for an updated unit) and starts the service once (a meeting may already be running); `disable`
     stops them before letting the socket go; `remove` deletes units, backups and the stamp.
-    `install_stale` compares the three files. The guard writes `%t/amd-npu-meeting-guard` ("<epoch>
-    <stopped|failed> <other|none> <id or -> <notified epoch>"), used for the 60 s notice limit and by
-    `status` (shown for an hour; every field regex-checked before arithmetic). `status --json`:
+    `install_stale` compares the three files. The guard writes `%t/amd-npu-meeting-guard/last` ("<epoch>
+    <stopped|failed|halted> <other|none> <id or -> <notified epoch>"), used for the 60 s notice limit,
+    the 2-minute repeat rule and by `status` (shown for an hour, red while `halted` and Voxtype is still
+    stopped; every field regex-checked before arithmetic). `enable` prints what the guard does (gate C4). `status --json`:
     `meetingGuard` = null (meetings off or Voxtype not pointing here), `active`, `off` or `blind`
     (`state_file` disabled/none/off/false); one `systemctl is-active` call now covers the proxy,
     socket, server and path unit. Doctor warns on `state_file` disabled and on `chunk_duration_secs`
-    under 15. Notices: at most one a minute, except "couldn't stop", always shown.
+    under 15. Notices: at most one a minute, except "couldn't stop" and "Voxtype stopped", always shown.
+  - **Another account can make both guards refuse (gate F3, accepted).** It can bind `[::1]:52625` or a
+    v6-only `[::]:52625` while our socket holds `127.0.0.1:52625`; both guards then read "other": every
+    dictation is cancelled and every meeting start kills Voxtype. Denial of service only, fails
+    closed, and the bar shows PORT TAKEN.
   - **Residual risks.** (1) Port lost mid-meeting: no write, no check; up to one chunk window goes out
     (a later `finalizing` write does trigger the guard, which then races the tail). Add-on if wanted:
     keep the guard alive during a meeting and recheck the port every 0.5 s. (2) Slow start: building
@@ -253,8 +280,9 @@ because only NPU dictations are counted.
     state write by ~50 ms, a race with the guard. (3) CLI file paths (`meeting import`, `retranscribe`,
     `recover --finish`, `voxtype transcribe <file>`) write no `meeting_state`. (4) `state_file`
     disabled: no `meeting_state` at all. (5) A queued `meeting stop` processed with the start. (6) The
-    few-ms re-watch gap above, and a "file says no" check that trusts realtime mtimes (a clock step back
-    could hide a config edit made after the daemon started). Re-read the meeting code on every Voxtype
+    few-ms re-watch gap above, and a "file says no" check that trusts realtime clocks (a forward clock
+    step after the daemon started could hide a config edit made before the step). (7) Finish on
+    Voxtype's interrupted-meeting notice (above). Re-read the meeting code on every Voxtype
     release (it changed a lot between 1.3.0 and 1.3.2). Only an authenticated transport (upstream:
     Unix-socket endpoint) closes 1-4.
   - **Testing.** Never start a real meeting, recording or daemon in tests, and never signal

@@ -373,7 +373,12 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
     checks the port's owner (about 50 ms, long before the first audio goes out after 30 seconds), and
     if it isn't you, it stops Voxtype outright, so the meeting audio it held is never sent, and tells
     you. Voxtype restarts a few seconds later; `voxtype meeting recover --discard <id>` deletes the
-    empty meeting. A normal stop would send the recording first, so the guard has to kill it.
+    empty meeting. A normal stop would send the recording first, so the guard has to kill it. If the
+    meeting starts again within 2 minutes (auto-record during a call), the guard leaves Voxtype
+    stopped, dictation too, until you run `systemctl --user start voxtype` once `amd-npu doctor` is green.
+  - **Don't press Finish** on Voxtype's "A meeting didn't finish" notice after the guard stopped a
+    meeting, until `amd-npu doctor` is green: it would send any audio Voxtype kept to whoever holds the
+    port. Discard it with `voxtype meeting recover --discard <id>` instead.
   - **What the meeting guard can't cover.** If the port is lost in the middle of a meeting, up to one
     chunk (30 seconds by default) can go out before anything notices. A meeting that takes longer to
     start than one chunk (very short chunks plus a slow speaker-detection model) could send its first
@@ -382,6 +387,9 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
     `state_file` disabled the guard can't see meetings. `amd-npu doctor` warns about the last two
     settings (`state_file`, and `meeting.chunk_duration_secs` under 15). Only a Voxtype option to
     reach the server over a private socket would close these (asked upstream).
+  - **Another account can make the guards refuse.** By listening on port 52625 over IPv6 (`[::1]`) it
+    makes both guards treat the port as taken, so every dictation is cancelled and every meeting is
+    stopped. It gets no audio, only stops you working; the card shows PORT TAKEN.
 - **Web pages can't use it.** FastFlowLM itself listens on `127.0.0.1:6669`, a port browsers refuse
   to connect to. The proxy on 52625 forwards only the API routes clients need (chat, completions,
   embeddings, transcription, model listing). It refuses requests from web pages (any origin not on
