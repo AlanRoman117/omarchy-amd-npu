@@ -55,7 +55,7 @@ check "fresh copies are not stale" [ "$(json | jq -r .stale)" = false ]
 echo "# changed" >>"$HOME/.local/share/amd-npu/meeting-guard.py"
 check "an outdated meeting-guard.py is stale" [ "$(json | jq -r .stale)" = true ]
 install_all; rm "$XDG_CONFIG_HOME/systemd/user/amd-npu-meeting-guard.path"
-check "a missing path unit is stale (upgrade from 0.15)" [ "$(json | jq -r .stale)" = true ]
+check "a missing path unit is stale (upgrade from 0.14)" [ "$(json | jq -r .stale)" = true ]
 install_all; echo "# changed" >>"$XDG_CONFIG_HOME/systemd/user/amd-npu-meeting-guard.service"
 check "an outdated guard service is stale" [ "$(json | jq -r .stale)" = true ]
 install_all
@@ -114,12 +114,12 @@ mkdir -p "$XDG_RUNTIME_DIR/amd-npu-meeting-guard"
 S=$XDG_RUNTIME_DIR/amd-npu-meeting-guard/last
 now=$(date +%s)
 echo "$now stopped other 3f2a-11 $now" >"$S"
-check "stopped: shown with the discard command" grep -q "the meeting guard stopped a Voxtype meeting (another account held port 52625). Delete the leftover: voxtype meeting recover --discard 3f2a-11 (not --finish" <<<"$(status_text)"
+check "stopped: shown with the discard command" grep -q "the meeting guard stopped a Voxtype meeting (another account held port 52625). If you haven't yet, delete the leftover: voxtype meeting recover --discard 3f2a-11 ('voxtype meeting recover' lists what's left; never --finish, and don't press Finish on Voxtype's notice until the port line above is green" <<<"$(status_text)"
 echo "$now failed none - $now" >"$S"
 check "failed: red" grep -q "the meeting guard couldn't stop a Voxtype meeting (nothing held port 52625 for this account)" <<<"$(status_text)"
 echo "$now halted other abc-2 $now" >"$S"
 out=$(status_text)
-check "halted, Voxtype still stopped: red, with how to start it" grep -q "the meeting guard stopped Voxtype (another account held port 52625, and a meeting started again after its restart). Voxtype stays stopped, dictation too: once this is green, run systemctl --user start voxtype" <<<"$out"
+check "halted, Voxtype still stopped: red, with how to start it" grep -q "the meeting guard stopped Voxtype (another account held port 52625, and a meeting started again after its restart). Voxtype stays stopped, dictation too: once the port line above is green, run systemctl --user start voxtype. If you haven't yet, delete the leftovers" <<<"$out"
 check "halted: says not to press Finish" grep -q "don't press Finish" <<<"$out"
 FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=active" check "halted, Voxtype started again: only the warning" bash -c 'out=$("$1" status 2>&1); grep -q "meeting guard stopped a Voxtype meeting" <<<"$out" && ! grep -q "Voxtype stays stopped" <<<"$out"' _ "$CLI"
 echo "$now halted other abc-2 $now" >"$S"
@@ -160,6 +160,30 @@ check "hostile meeting id: ignored" bash -c '! grep -q "meeting guard stopped" <
 rm "$S"; echo "$now stopped other abc $now" >"$T/real-stamp"; ln -s "$T/real-stamp" "$S"
 check "symlinked stamp: ignored" bash -c '! grep -q "meeting guard stopped" <<<"$1"' _ "$(status_text)"
 rm -f "$S"
+
+echo "other server / engine with Voxtype down"
+sed -i 's|^remote_endpoint = "http://127.0.0.1:52625"|remote_endpoint = "http://192.168.1.9:9000"|' "$XDG_CONFIG_HOME/voxtype/config.toml"
+out=$(FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=failed" status_text)
+check "another server, Voxtype down: says so too" bash -c 'grep -q "Voxtype uses another remote server" <<<"$1" && grep -q "Voxtype isn.t running (voxtype.service failed)" <<<"$1"' _ "$out"
+config "" "enabled = false"
+
+echo "guard-effective timeout cache"
+rm -f "$XDG_RUNTIME_DIR"/amd-npu-guard-effective
+: >"$FAKE_LOG"
+t0=$(date +%s%N); FAKE_VOX_SLEEP=5 "$CLI" status --json >/dev/null; t1=$(date +%s%N)
+check "a hanging voxtype config get is cut at 3 s" [ $(( (t1 - t0) / 1000000 )) -lt 4500 ]
+check "and remembered as a timeout" grep -qE '^timeout@[0-9]+ ' "$XDG_RUNTIME_DIR/amd-npu-guard-effective"
+: >"$FAKE_LOG"
+t0=$(date +%s%N); FAKE_VOX_SLEEP=5 "$CLI" status --json >/dev/null; t1=$(date +%s%N)
+check "the next status --json within 60 s doesn't ask again" bash -c '! grep -q "config get" "$1" && [ "$2" -lt 2000 ]' _ "$FAKE_LOG" $(( (t1 - t0) / 1000000 ))
+read -r v k <"$XDG_RUNTIME_DIR/amd-npu-guard-effective"; echo "timeout@$(( $(date +%s) - 61 )) $k" >"$XDG_RUNTIME_DIR/amd-npu-guard-effective"
+: >"$FAKE_LOG"; "$CLI" status --json >/dev/null
+check "after 60 s it asks again" grep -q "config get" "$FAKE_LOG"
+check "the timeout is never reported as yes/no" [ "$(FAKE_VOX_SLEEP=0 "$CLI" status --json | jq -r '.guardIgnored')" = false ]
+
+echo "no XDG_RUNTIME_DIR"
+check "the stamp paths are empty, so remove never touches /tmp" bash -c 'env -u XDG_RUNTIME_DIR bash -c '"'"'source <(sed "/^case \${1:-help} in/,\$d" "$1"); [[ -z $MEETING_STAMP_DIR && -z $MEETING_STAMP ]]'"'"' _ "$1"' _ "$CLI"
+check "remove guards the rm" grep -q '\[\[ -n \$MEETING_STAMP_DIR \]\] && rm -rf "\$MEETING_STAMP_DIR"' "$CLI"
 
 echo "meeting_guard_on (enable)"
 : >"$FAKE_LOG"

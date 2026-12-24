@@ -46,8 +46,9 @@ MEETING_SVC_FILE="$CONFIG_HOME/systemd/user/$MEETING_SVC"
 # Written by meeting-guard.py when it acts, in the service's RuntimeDirectory=:
 # "<epoch> <stopped|failed|halted|late> <other|none> <meeting id or -> <epoch>" (halted: it stopped
 # voxtype.service after a repeat; late: a repeat, but too long after the kill to stop it safely).
-MEETING_STAMP_DIR="${XDG_RUNTIME_DIR:-/tmp}/amd-npu-meeting-guard"
-MEETING_STAMP="$MEETING_STAMP_DIR/last"
+# Empty without XDG_RUNTIME_DIR (the guard itself exits then): never a shared /tmp path.
+MEETING_STAMP_DIR="${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/amd-npu-meeting-guard}"
+MEETING_STAMP="${MEETING_STAMP_DIR:+$MEETING_STAMP_DIR/last}"
 LEGACY_UNIT="flm-asr.service"
 STATE_DIR="$CONFIG_HOME/amd-npu"
 SERVER_ENV="$STATE_DIR/server.env"
@@ -548,7 +549,8 @@ guard_effective_set() {
   [[ -n $GUARD_EFF ]] && return 0
   GUARD_EFF=unknown
   guard_installed || return 0
-  local dir=${XDG_RUNTIME_DIR:-} cache="" bin="" key="" v="" k="" tmp rc
+  local dir=${XDG_RUNTIME_DIR:-} cache="" bin="" key="" v="" k="" tmp rc now
+  printf -v now '%(%s)T' -1  # a builtin: no fork
   [[ -n $dir && -d $dir && -O $dir ]] && cache="$dir/amd-npu-guard-effective"
   if [[ $VOX_CACHE_LOADED == 1 ]]; then
     # vox_cache_load already ran Python: it found the binary and stat'ed config and binary (.ident).
@@ -559,14 +561,16 @@ guard_effective_set() {
   if [[ -n $key && -n $cache && -f $cache && ! -L $cache && -O $cache ]]; then
     read -r v k <"$cache" 2>/dev/null || true
     [[ $k == "$key" && ( $v == yes || $v == no || $v == unknown ) ]] && { GUARD_EFF=$v; return 0; }
+    # A timed-out ask is remembered as unknown for 60 s only (the card's status --json runs every 5 s).
+    [[ $k == "$key" && $v =~ ^timeout@([0-9]{1,12})$ ]] && (( now - 10#${BASH_REMATCH[1]} < 60 )) && return 0
   fi
   [[ -n $bin ]] || return 0
   rc=0
   v=$(RUST_LOG=off timeout 3 "$bin" -q -c "$VOXTYPE_CONFIG" config get output.pre_recording_command 2>/dev/null </dev/null) || rc=$?
-  if (( rc == 124 )); then return 0; fi  # timed out: unknown, but not remembered
-  if (( rc != 0 )) || [[ -z $v ]]; then v=unknown   # old Voxtype or any failure: remembered, so it isn't run every few seconds
+  if (( rc == 124 )); then v="timeout@$now"  # unknown; asked again after 60 s
+  elif (( rc != 0 )) || [[ -z $v ]]; then v=unknown   # old Voxtype or any failure: remembered, so it isn't run every few seconds
   elif [[ $v =~ $GUARD_RE ]]; then v=yes; else v=no; fi
-  GUARD_EFF=$v
+  [[ $v == timeout@* ]] || GUARD_EFF=$v
   if [[ -n $key && -n $cache && ! -L $cache ]] && tmp=$(mktemp "$dir/.amd-npu-guard.XXXXXX" 2>/dev/null); then
     printf '%s %s\n' "$v" "$key" >"$tmp" && mv -fT "$tmp" "$cache" 2>/dev/null || rm -f "$tmp"
   fi
@@ -724,7 +728,7 @@ voxtype_running() {
 
 # The meeting guard's last action this boot, if it was in the past hour: "<HH:MM> <result> <owner> <id>".
 meeting_guard_last() {
-  [[ -f $MEETING_STAMP && ! -L $MEETING_STAMP && -O $MEETING_STAMP ]] || return 0
+  [[ -n $MEETING_STAMP && -f $MEETING_STAMP && ! -L $MEETING_STAMP && -O $MEETING_STAMP ]] || return 0
   local epoch result owner id notified now
   read -r epoch result owner id notified <"$MEETING_STAMP" 2>/dev/null || true
   # The file is ours, but never let its contents reach arithmetic unchecked.
@@ -1265,8 +1269,8 @@ cmd_status() {
     remote) if voxtype_points_here; then
         if ((released && !up)) && voxtype_on_npu; then bad "Voxtype still sends dictation to the released NPU, so it fails: run 'amd-npu resume'"
         elif voxtype_on_npu; then if ((vox_up)); then ok "Voxtype dictates on the NPU"; else vox_down; fi
-        else note "$(not_on_npu_note)"; ready=1; fi
-      else note "Voxtype uses another remote server ($(voxtype_cfg get remote_endpoint))"; ready=1; fi ;;
+        else note "$(not_on_npu_note)"; ((vox_up)) || vox_down; ready=1; fi
+      else note "Voxtype uses another remote server ($(voxtype_cfg get remote_endpoint))"; ((vox_up)) || vox_down; ready=1; fi ;;
     -) note "Voxtype not set up" ;;
     *) if ((vox_up)); then note "Voxtype dictates on its CPU model"; else vox_down; fi; [[ $(mode) == exclusive ]] || ready=1 ;;
   esac
@@ -1290,10 +1294,10 @@ cmd_status() {
       local discard; discard="voxtype meeting recover --discard $([[ ${lastf[3]} == - ]] && echo '<id>' || echo "${lastf[3]}")"
       if [[ ${lastf[1]} == failed ]]; then bad "At ${lastf[0]} the meeting guard couldn't stop a Voxtype meeting ($why): journalctl --user -u $MEETING_SVC"; ready=1
       elif [[ ${lastf[1]} == halted ]] && ((!vox_up)); then
-        bad "At ${lastf[0]} the meeting guard stopped Voxtype ($why, and a meeting started again after its restart). Voxtype stays stopped, dictation too: once this is green, run systemctl --user start voxtype. Delete the leftovers with $discard; don't press Finish on Voxtype's notice (it would send any kept audio)"; ready=1
+        bad "At ${lastf[0]} the meeting guard stopped Voxtype ($why, and a meeting started again after its restart). Voxtype stays stopped, dictation too: once the port line above is green, run systemctl --user start voxtype. If you haven't yet, delete the leftovers: $discard ('voxtype meeting recover' lists what's left; never --finish, and don't press Finish on Voxtype's notice: it sends the kept audio)"; ready=1
       else
         [[ ${lastf[1]} == late ]] && warn "At ${lastf[0]} a Voxtype meeting started again within 2 minutes of the meeting guard's kill, and Voxtype couldn't be left stopped safely, so it restarted: end the call or turn auto-record off"
-        warn "At ${lastf[0]} the meeting guard stopped a Voxtype meeting ($why). Delete the leftover: $discard (not --finish, and don't press Finish on Voxtype's notice until this is green: it sends the kept audio)"; fi
+        warn "At ${lastf[0]} the meeting guard stopped a Voxtype meeting ($why). If you haven't yet, delete the leftover: $discard ('voxtype meeting recover' lists what's left; never --finish, and don't press Finish on Voxtype's notice until the port line above is green: it sends the kept audio)"; fi
     fi
     voxtype_on_npu && [[ $(voxtype_cfg get eager_processing) == true ]] &&
       note "Voxtype eager_processing is on: about one extra NPU request per 5 s while you talk, and a failed chunk silently drops that part of your text (set it to false)"
@@ -1362,6 +1366,9 @@ doctor_voxtype_extras() {
 cmd_doctor() {
   vox_cache_load
   cmd_check || true
+  # Doctor's exit code is its own checks (browser protection, the live request), on purpose: status's
+  # red lines are printed above for the reader, but a stopped Voxtype or a released NPU shouldn't make
+  # the protection checks look failed (status itself exits 1 for those).
   cmd_status || true
   local fail=0
   doctor_voxtype_extras
@@ -1710,7 +1717,7 @@ cmd_remove() {
   step "Remove"
   rm -f "$UNIT_FILE" "$PROXY_UNIT_FILE" "$PROXY_SOCKET_FILE" "$UNIT_FILE".bak.* "$PROXY_UNIT_FILE".bak.* "$PROXY_SOCKET_FILE".bak.*
   rm -f "$MEETING_PATH_FILE" "$MEETING_SVC_FILE" "$MEETING_PATH_FILE".bak.* "$MEETING_SVC_FILE".bak.*
-  rm -rf "$MEETING_STAMP_DIR"
+  [[ -n $MEETING_STAMP_DIR ]] && rm -rf "$MEETING_STAMP_DIR"
   if [[ -f $F9_TOGGLE ]]; then
     rm -f "$F9_TOGGLE"
     hyprctl reload >/dev/null 2>&1 || true
@@ -1758,9 +1765,10 @@ amd-npu $VERSION - dictation and small local LLMs on the AMD XDNA2 NPU
 Setup
   check                 Is this machine supported? What's installed?
   install               NPU runtime + FastFlowLM + memlock limit (sudo, then reboot)
-  enable [--yes]        Download Whisper, start the NPU server, point Voxtype at it
-                        (asks before changing Voxtype's config; --yes skips asking)
-  disable / remove      Stop, putting Voxtype's own settings back / uninstall
+  enable [--yes]        Download Whisper, start the NPU server, point Voxtype at it (and
+                        switch its engine to Whisper if needed), install the dictation and
+                        meeting guards (asks before changing Voxtype's config; --yes skips asking)
+  disable / remove      Stop, putting Voxtype's own settings back and removing both guards / uninstall
   release / resume      Free the NPU and its memory (dictation on the CPU model) / bring it back
   hide-npu <command>    Run a program (e.g. a ROCm app) with the NPU hidden from it
   setup-state           One word for the bar card: unsupported, driver, install, reboot,
