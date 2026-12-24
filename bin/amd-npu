@@ -36,6 +36,15 @@ PROXY_SOCKET_FILE="$CONFIG_HOME/systemd/user/$PROXY_SOCKET"
 # Fixed path: the unit runs %h/.local/share/amd-npu/proxy.py (systemd has no data-home specifier).
 PROXY_DIR="$HOME/.local/share/amd-npu"
 GUARD="$PROXY_DIR/dictation-guard.py"
+# The meeting guard: the path unit watches Voxtype's $XDG_RUNTIME_DIR/voxtype/meeting_state and starts
+# the oneshot, which runs meeting-guard.py (kills Voxtype if a meeting runs while port 52625 isn't ours).
+MEETING_GUARD="$PROXY_DIR/meeting-guard.py"
+MEETING_PATH="amd-npu-meeting-guard.path"
+MEETING_PATH_FILE="$CONFIG_HOME/systemd/user/$MEETING_PATH"
+MEETING_SVC="amd-npu-meeting-guard.service"
+MEETING_SVC_FILE="$CONFIG_HOME/systemd/user/$MEETING_SVC"
+# Written by meeting-guard.py when it acts: "<epoch> <stopped|failed> <other|none> <meeting id or -> <epoch>".
+MEETING_STAMP="${XDG_RUNTIME_DIR:-/tmp}/amd-npu-meeting-guard"
 LEGACY_UNIT="flm-asr.service"
 STATE_DIR="$CONFIG_HOME/amd-npu"
 SERVER_ENV="$STATE_DIR/server.env"
@@ -256,7 +265,7 @@ if vox:
 # quoted key) can't shift the NUL-separated stream.
 KEYS = {"whisper": ("mode", "backend", "remote_endpoint", "remote_model", "remote_timeout_secs", "model", "eager_processing"),
         "output": ("pre_recording_command",),
-        "meeting": ("enabled",)}
+        "meeting": ("enabled", "chunk_duration_secs")}
 try:
     with open(os.path.realpath(sys.argv[1]), "rb") as f:
         config = tomllib.load(f)
@@ -265,6 +274,10 @@ except (OSError, ValueError):  # TOMLDecodeError and UnicodeDecodeError are both
 engine = config.get("engine")  # top level; cache key ".engine"
 if isinstance(engine, str):
     sys.stdout.write(f".engine\0{engine.replace(chr(0), '')}\0")
+state_file = config.get("state_file")  # top level; "disabled" (or none/off/false) blinds the meeting guard
+if isinstance(state_file, (str, bool)):
+    text = str(state_file).lower() if isinstance(state_file, bool) else state_file
+    sys.stdout.write(f".state_file\0{text.replace(chr(0), '')}\0")
 for section, keys in KEYS.items():
     table = config.get(section, {})
     if not isinstance(table, dict):
@@ -655,8 +668,55 @@ install_stale() {
     ! cmp -s "$ROOT/systemd/$UNIT" "$UNIT_FILE" ||
     ! cmp -s "$ROOT/systemd/$PROXY_UNIT" "$PROXY_UNIT_FILE" ||
     ! cmp -s "$ROOT/systemd/$PROXY_SOCKET" "$PROXY_SOCKET_FILE" ||
+    ! cmp -s "$ROOT/lib/meeting-guard.py" "$MEETING_GUARD" ||
+    ! cmp -s "$ROOT/systemd/$MEETING_PATH" "$MEETING_PATH_FILE" ||
+    ! cmp -s "$ROOT/systemd/$MEETING_SVC" "$MEETING_SVC_FILE" ||
     { voxtype_points_here && ! guard_installed; }
 }
+
+# --- meeting guard ----------------------------------------------------------
+# Voxtype has no pre-meeting hook, so the dictation guard never runs for meetings. Instead a path unit
+# (inotify, nothing runs in between) starts lib/meeting-guard.py at every write of Voxtype's
+# meeting_state; if a meeting runs, Voxtype sends here and port 52625 isn't this account's, it kills
+# the daemon (SIGKILL: every graceful stop sends the buffered audio first). See CLAUDE.md.
+
+# Starts (or restarts, so an updated unit's watch is set up afresh) the path unit, then runs the guard
+# once for a meeting that may already be running, since a path unit only reacts to changes.
+meeting_guard_on() {
+  systemctl --user enable "$MEETING_PATH" >/dev/null 2>&1 || true
+  if systemctl --user restart "$MEETING_PATH" >/dev/null 2>&1; then
+    systemctl --user start "$MEETING_SVC" >/dev/null 2>&1 || true
+    ok "Meeting guard watching Voxtype's meetings ($MEETING_PATH)"
+  else
+    bad "The meeting guard didn't start (journalctl --user -u $MEETING_PATH)"
+  fi
+}
+
+# Voxtype's meeting settings, from the vox_cache_load snapshot: MG_ON (meeting.enabled), MG_BLIND
+# (state_file disabled: no meeting_state, so the guard sees nothing) and MG_CHUNK (chunk_duration_secs,
+# digits only, empty when unset or odd; Voxtype's default is 30).
+meeting_facts() {
+  MG_ON=0 MG_BLIND=0 MG_CHUNK=""
+  [[ $(VOX_SECTION=meeting voxtype_cfg get enabled) == true ]] && MG_ON=1
+  local v; v=$(VOX_SECTION=. voxtype_cfg get state_file)
+  case ${v,,} in disabled | none | off | false) MG_BLIND=1 ;; esac
+  v=$(VOX_SECTION=meeting voxtype_cfg get chunk_duration_secs)
+  [[ $v =~ ^[0-9]{1,6}$ ]] && MG_CHUNK=$v
+  return 0
+}
+
+# The meeting guard's last action this boot, if it was in the past hour: "<HH:MM> <result> <owner> <id>".
+meeting_guard_last() {
+  [[ -f $MEETING_STAMP && ! -L $MEETING_STAMP && -O $MEETING_STAMP ]] || return 0
+  local epoch result owner id notified now
+  read -r epoch result owner id notified <"$MEETING_STAMP" 2>/dev/null || true
+  # The file is ours, but never let its contents reach arithmetic unchecked.
+  [[ $epoch =~ ^[0-9]{1,12}$ && $result =~ ^(stopped|failed)$ && $owner =~ ^(other|none)$ && $id =~ ^([A-Za-z0-9_-]{1,64}|-)$ ]] || return 0
+  now=$(date +%s)
+  (( now - 10#$epoch < 3600 )) || return 0
+  echo "$(date -d "@$epoch" +%H:%M) $result $owner $id"
+}
+
 
 # The session's memlock ceiling is unlimited (the user service manager's hard limit).
 memlock_ready() {
@@ -957,9 +1017,12 @@ cmd_enable() {
   install_unit "$UNIT" "$UNIT_FILE"
   install_unit "$PROXY_UNIT" "$PROXY_UNIT_FILE"
   install_unit "$PROXY_SOCKET" "$PROXY_SOCKET_FILE"
+  install_unit "$MEETING_PATH" "$MEETING_PATH_FILE"
+  install_unit "$MEETING_SVC" "$MEETING_SVC_FILE"
   mkdir -p "$PROXY_DIR"
   cp "$ROOT/lib/proxy.py" "$PROXY_DIR/proxy.py"
   cp "$ROOT/lib/dictation-guard.py" "$GUARD"
+  cp "$ROOT/lib/meeting-guard.py" "$MEETING_GUARD"
   systemctl --user daemon-reload
   systemctl --user enable "$UNIT" >/dev/null 2>&1
   if ! systemctl --user is-active --quiet "$PROXY_SOCKET"; then
@@ -970,6 +1033,7 @@ cmd_enable() {
   fi
   systemctl --user enable "$PROXY_SOCKET" >/dev/null 2>&1
   ok "Port $PORT held for this account ($PROXY_SOCKET)"
+  meeting_guard_on
   restart_server
   rm -f "$RELEASED"
   ok "Running; API on $URL ($(mode)), FastFlowLM behind it on 127.0.0.1:6669"
@@ -1050,9 +1114,11 @@ cmd_status_json() {
   local service=inactive server=false proxy=inactive whisper_dl=false llm="" llm_info="null" port_ok=true stale=false
   local health released=false; health=$(npu_health)
   [[ -f $RELEASED ]] && released=true
-  local guard=false held=false
-  systemctl --user is-active --quiet "$PROXY_UNIT" && proxy=active
-  systemctl --user is-active --quiet "$PROXY_SOCKET" && held=true
+  local guard=false held=false st=()
+  # One systemctl for the four units (status --json runs every 5 s while the card is open).
+  mapfile -t st < <(systemctl --user is-active "$PROXY_UNIT" "$PROXY_SOCKET" "$UNIT" "$MEETING_PATH" 2>/dev/null || true)
+  [[ ${st[0]-} == active ]] && proxy=active
+  [[ ${st[1]-} == active ]] && held=true
   guard_installed && guard=true
   local guard_ignored=false
   guard_dropped && { guard=false; guard_ignored=true; }
@@ -1060,8 +1126,16 @@ cmd_status_json() {
   local on_npu=false; voxtype_points_here && [[ $engine == whisper ]] && on_npu=true
   [[ $(port_owner "$PORT") == other ]] && port_ok=false
   install_stale && stale=true
-  systemctl --user is-active --quiet "$UNIT" && service=active
+  [[ ${st[2]-} == active ]] && service=active
   [[ -f $UNIT_FILE ]] || service=missing
+  # null: nothing to guard (meetings off, or Voxtype doesn't send here); else active, off or blind.
+  local mguard=""
+  if voxtype_points_here; then
+    meeting_facts
+    if ((MG_ON)); then
+      if ((MG_BLIND)); then mguard=blind; elif [[ ${st[3]-} == active ]]; then mguard=active; else mguard=off; fi
+    fi
+  fi
   server_up && server=true
   [[ -d $WHISPER_DIR ]] && whisper_dl=true
   [[ $server == true ]] && llm=$(loaded_llm)
@@ -1076,8 +1150,10 @@ cmd_status_json() {
     --argjson models "$(models_json | jq -c '[.[] | select(.installed) | {name, params, footprint, ctx, maxCtx}]')" \
     --argjson portOk "$port_ok" --argjson stale "$stale" --argjson guard "$guard" --argjson guardIgnored "$guard_ignored" --argjson portHeld "$held" \
     --arg health "$health" --argjson released "$released" --argjson embed "$(embed_status_json)" --arg f9 "$(f9_mode)" \
+    --arg mguard "$mguard" \
     '{service: $service, proxy: $proxy, server: $server, model: $model, modelName: $modelName, url: $url,
-      portOk: $portOk, portHeld: $portHeld, guard: $guard, guardIgnored: $guardIgnored, stale: $stale, released: $released, f9: $f9, npuHealth: ($health | split(" ")[0]),
+      portOk: $portOk, portHeld: $portHeld, guard: $guard, guardIgnored: $guardIgnored,
+      meetingGuard: (if $mguard == "" then null else $mguard end), stale: $stale, released: $released, f9: $f9, npuHealth: ($health | split(" ")[0]),
       npuDetail: ($health | sub("^[a-z]+ ?"; "")),
       firmware: $firmware, backend: $backend, onNpu: $onNpu, engine: $engine, last: $last, mode: $mode, rssMb: $rss, npuMb: $npuMb,
       llm: (if $llm == "" then null else ($llmInfo + {name: $llm, ctxSetting: $ctx}) end),
@@ -1168,8 +1244,26 @@ cmd_status() {
     *) note "Voxtype dictates on its CPU model"; [[ $(mode) == exclusive ]] || ready=1 ;;
   esac
   if voxtype_points_here; then
-    [[ $(VOX_SECTION=meeting voxtype_cfg get enabled) == true ]] &&
-      warn "Voxtype meeting mode is on: meetings $([[ $(voxtype_engine) == whisper ]] && echo "are sent to the NPU too" || echo "can be sent to the NPU too (meeting start --engine whisper)"), and the dictation guard doesn't run for them (Voxtype has no pre-meeting hook). amd-npu-proxy.socket still holds the port for your account."
+    meeting_facts
+    local mg=() last
+    mapfile -t mg < <(systemctl --user is-active "$MEETING_PATH" "$MEETING_SVC" 2>/dev/null || true)
+    if [[ ${mg[0]-} == active ]]; then ok "Meeting guard on ($MEETING_PATH): a Voxtype meeting is stopped as it starts if port $PORT isn't this account's"
+    elif ((MG_ON)); then bad "Meeting guard not running ($MEETING_PATH ${mg[0]:-missing}): run 'amd-npu enable'"; ready=1
+    else note "Meeting guard not running ($MEETING_PATH); Voxtype's meetings are off, so nothing is exposed ('amd-npu enable' starts it)"; fi
+    [[ ${mg[1]-} == failed ]] && { bad "The meeting guard failed on its last run: journalctl --user -u $MEETING_SVC"; ready=1; }
+    if ((MG_ON)); then
+      warn "Voxtype meeting mode is on: meetings $([[ $(voxtype_engine) == whisper ]] && echo "are sent to the NPU too" || echo "can be sent to the NPU too (meeting start --engine whisper)"). The meeting guard covers their start: it kills Voxtype before the first chunk is sent if port $PORT isn't this account's (Voxtype has no pre-meeting hook). Not covered: the port lost in the middle of a meeting (up to one chunk), a start slower than one chunk, and file commands (voxtype meeting import, retranscribe, recover --finish, voxtype transcribe <file>). See the README."
+      ((MG_BLIND)) && warn "Voxtype's state_file is disabled, so it writes no meeting_state and the meeting guard can't see a meeting start: set state_file = \"auto\" (Voxtype's default) at the top of its config"
+      [[ -n $MG_CHUNK ]] && (( 10#$MG_CHUNK < 15 )) &&
+        warn "Voxtype's meeting.chunk_duration_secs is $MG_CHUNK: the first audio is sent that many seconds after recording starts, and a slow meeting start (an ML diarizer loading) can use up that margin before the guard runs. Keep it at 15 or more (default 30)"
+    fi
+    last=$(meeting_guard_last)
+    if [[ -n $last ]]; then
+      local -a lastf; read -r -a lastf <<<"$last"
+      local why="nothing held port $PORT for this account"; [[ ${lastf[2]} == other ]] && why="another account held port $PORT"
+      if [[ ${lastf[1]} == failed ]]; then bad "At ${lastf[0]} the meeting guard couldn't stop a Voxtype meeting ($why): journalctl --user -u $MEETING_SVC"; ready=1
+      else warn "At ${lastf[0]} the meeting guard stopped a Voxtype meeting ($why). Delete the leftover: voxtype meeting recover --discard $([[ ${lastf[3]} == - ]] && echo '<id>' || echo "${lastf[3]}") (not --finish: it sends the audio)"; fi
+    fi
     voxtype_on_npu && [[ $(voxtype_cfg get eager_processing) == true ]] &&
       note "Voxtype eager_processing is on: about one extra NPU request per 5 s while you talk, and a failed chunk silently drops that part of your text (set it to false)"
   fi
@@ -1487,7 +1581,8 @@ cmd_disable() {
   if (( VOX_WHISPER_LEFT )); then ok "Voxtype's [whisper] left as you set it; the dictation guard removed"
   else ok "Voxtype's own settings restored"; fi
   systemctl --user disable --now "$UNIT" >/dev/null 2>&1 || true
-  # Voxtype no longer sends audio to the port, so it can be let go.
+  # Voxtype no longer sends audio to the port, so it can be let go, and nothing is left to guard.
+  systemctl --user disable --now "$MEETING_PATH" "$MEETING_SVC" >/dev/null 2>&1 || true
   systemctl --user disable --now "$PROXY_SOCKET" "$PROXY_UNIT" >/dev/null 2>&1 || true
   rm -f "$RELEASED"
   ok "$UNIT stopped; the NPU is free"
@@ -1577,6 +1672,7 @@ cmd_remove() {
   cmd_disable
   step "Remove"
   rm -f "$UNIT_FILE" "$PROXY_UNIT_FILE" "$PROXY_SOCKET_FILE" "$UNIT_FILE".bak.* "$PROXY_UNIT_FILE".bak.* "$PROXY_SOCKET_FILE".bak.*
+  rm -f "$MEETING_PATH_FILE" "$MEETING_SVC_FILE" "$MEETING_PATH_FILE".bak.* "$MEETING_SVC_FILE".bak.* "$MEETING_STAMP"
   if [[ -f $F9_TOGGLE ]]; then
     rm -f "$F9_TOGGLE"
     hyprctl reload >/dev/null 2>&1 || true
@@ -1584,7 +1680,7 @@ cmd_remove() {
   fi
   rm -rf "$PROXY_DIR"
   systemctl --user daemon-reload
-  ok "Removed $UNIT and $PROXY_UNIT"
+  ok "Removed $UNIT, $PROXY_UNIT and the meeting guard"
   if [[ -d $WHISPER_DIR ]] && confirm "Delete the Whisper model ($(du -sh "$WHISPER_DIR" | cut -f1))?"; then
     rm -rf "$WHISPER_DIR"
     ok "Whisper model deleted"
