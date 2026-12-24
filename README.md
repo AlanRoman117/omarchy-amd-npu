@@ -375,7 +375,8 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
     you. Voxtype restarts a few seconds later; `voxtype meeting recover --discard <id>` deletes the
     empty meeting. A normal stop would send the recording first, so the guard has to kill it. If the
     meeting starts again within 2 minutes (auto-record during a call), the guard leaves Voxtype
-    stopped, dictation too, until you run `systemctl --user start voxtype` once `amd-npu doctor` is green.
+    stopped, dictation too, until you run `systemctl --user start voxtype` once `amd-npu doctor` is green
+    (systemd shows it as `failed` meanwhile, because its last exit was the guard's kill).
   - **Don't press Finish** on Voxtype's "A meeting didn't finish" notice after the guard stopped a
     meeting, until `amd-npu doctor` is green: it would send any audio Voxtype kept to whoever holds the
     port. Discard it with `voxtype meeting recover --discard <id>` instead.

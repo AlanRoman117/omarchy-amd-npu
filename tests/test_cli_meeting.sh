@@ -122,6 +122,31 @@ out=$(status_text)
 check "halted, Voxtype still stopped: red, with how to start it" grep -q "the meeting guard stopped Voxtype (another account held port 52625, and a meeting started again after its restart). Voxtype stays stopped, dictation too: once this is green, run systemctl --user start voxtype" <<<"$out"
 check "halted: says not to press Finish" grep -q "don't press Finish" <<<"$out"
 FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=active" check "halted, Voxtype started again: only the warning" bash -c 'out=$("$1" status 2>&1); grep -q "meeting guard stopped a Voxtype meeting" <<<"$out" && ! grep -q "Voxtype stays stopped" <<<"$out"' _ "$CLI"
+echo "$now halted other abc-2 $now" >"$S"
+out=$(FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=failed" status_text)
+check "halted, voxtype.service failed (its last exit was the SIGKILL): the red halted line" grep -q "Voxtype stays stopped, dictation too" <<<"$out"
+check "halted: no contradicting green 'dictates on the NPU' line" bash -c '! grep -q "Voxtype dictates on the NPU" <<<"$1"' _ "$out"
+check "halted: a note that Voxtype isn't running, pointing below" grep -q "Voxtype isn't running (the meeting guard stopped it; see below)" <<<"$out"
+out=$(FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=inactive" status_text)
+check "halted, voxtype.service inactive: also still stopped" grep -q "Voxtype stays stopped, dictation too" <<<"$out"
+rm -f "$S"
+out=$(FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=failed" status_text)
+check "not halted, Voxtype down: red, with how to start it" grep -q "Voxtype isn't running (voxtype.service failed): systemctl --user start voxtype" <<<"$out"
+check "and no green 'dictates on the NPU' line" bash -c '! grep -q "Voxtype dictates on the NPU" <<<"$1"' _ "$out"
+out=$(FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=active" status_text)
+check "Voxtype running: dictates on the NPU" grep -q "Voxtype dictates on the NPU" <<<"$out"
+mkdir -p "$T/vbin" "$XDG_RUNTIME_DIR/voxtype"; ln -sf /usr/bin/sleep "$T/vbin/voxtype"
+"$T/vbin/voxtype" 30 & vpid=$!   # our own stand-in daemon outside systemd (comm "voxtype")
+echo "$vpid" >"$XDG_RUNTIME_DIR/voxtype/pid"
+out=$(FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=inactive" status_text)
+kill "$vpid"; wait "$vpid" 2>/dev/null; rm -f "$XDG_RUNTIME_DIR/voxtype/pid"
+check "a daemon outside systemd (live pid file) counts as running" grep -q "Voxtype dictates on the NPU" <<<"$out"
+: >"$FAKE_LOG"; FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=active" status_text >/dev/null
+check "status asks systemd about Voxtype once (batched with the guard units)" [ "$(grep -c 'is-active voxtype.service amd-npu-meeting-guard.path amd-npu-meeting-guard.service' "$FAKE_LOG")" = 1 -a "$(grep -c 'voxtype.service' "$FAKE_LOG")" = 1 ]
+check "status --json voxtypeRunning true" [ "$(FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=active" "$CLI" status --json | jq -r .voxtypeRunning)" = true ]
+check "status --json voxtypeRunning false when failed" [ "$(FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=failed" "$CLI" status --json | jq -r .voxtypeRunning)" = false ]
+: >"$FAKE_LOG"; "$CLI" status --json >/dev/null
+check "status --json still one is-active call" [ "$(grep -c 'is-active' "$FAKE_LOG")" = 1 ]
 echo "$now late none abc-3 $now" >"$S"
 out=$(status_text)
 check "late: says Voxtype restarted, plus the usual warning" bash -c 'grep -q "couldn.t be left stopped safely, so it restarted" <<<"$1" && grep -q "meeting guard stopped a Voxtype meeting" <<<"$1"' _ "$out"

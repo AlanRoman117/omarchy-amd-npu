@@ -712,6 +712,16 @@ meeting_facts() {
   return 0
 }
 
+# Is the Voxtype daemon running? $1 is voxtype.service's is-active state (from the caller's batch);
+# a daemon started outside systemd counts too (its pid file names a live voxtype of this account).
+# No fork: after a guard halt the unit reads "failed" (its last exit was the SIGKILL), else "inactive".
+voxtype_running() {
+  [[ ${1-} == active || ${1-} == activating || ${1-} == reloading ]] && return 0
+  local pid="" f=${XDG_RUNTIME_DIR:-/tmp}/voxtype/pid
+  [[ -f $f && -O $f ]] && read -r pid <"$f" 2>/dev/null
+  [[ $pid =~ ^[0-9]{1,9}$ && -O /proc/$pid && $(cat "/proc/$pid/comm" 2>/dev/null) == voxtype ]]
+}
+
 # The meeting guard's last action this boot, if it was in the past hour: "<HH:MM> <result> <owner> <id>".
 meeting_guard_last() {
   [[ -f $MEETING_STAMP && ! -L $MEETING_STAMP && -O $MEETING_STAMP ]] || return 0
@@ -1122,8 +1132,9 @@ cmd_status_json() {
   local health released=false; health=$(npu_health)
   [[ -f $RELEASED ]] && released=true
   local guard=false held=false st=()
-  # One systemctl for the four units (status --json runs every 5 s while the card is open).
-  mapfile -t st < <(systemctl --user is-active "$PROXY_UNIT" "$PROXY_SOCKET" "$UNIT" "$MEETING_PATH" 2>/dev/null || true)
+  # One systemctl for the five units (status --json runs every 5 s while the card is open).
+  mapfile -t st < <(systemctl --user is-active "$PROXY_UNIT" "$PROXY_SOCKET" "$UNIT" "$MEETING_PATH" voxtype.service 2>/dev/null || true)
+  local vox_running=false; voxtype_running "${st[4]-}" && vox_running=true
   [[ ${st[0]-} == active ]] && proxy=active
   [[ ${st[1]-} == active ]] && held=true
   guard_installed && guard=true
@@ -1157,10 +1168,10 @@ cmd_status_json() {
     --argjson models "$(models_json | jq -c '[.[] | select(.installed) | {name, params, footprint, ctx, maxCtx}]')" \
     --argjson portOk "$port_ok" --argjson stale "$stale" --argjson guard "$guard" --argjson guardIgnored "$guard_ignored" --argjson portHeld "$held" \
     --arg health "$health" --argjson released "$released" --argjson embed "$(embed_status_json)" --arg f9 "$(f9_mode)" \
-    --arg mguard "$mguard" \
+    --arg mguard "$mguard" --argjson voxRunning "$vox_running" \
     '{service: $service, proxy: $proxy, server: $server, model: $model, modelName: $modelName, url: $url,
       portOk: $portOk, portHeld: $portHeld, guard: $guard, guardIgnored: $guardIgnored,
-      meetingGuard: (if $mguard == "" then null else $mguard end), stale: $stale, released: $released, f9: $f9, npuHealth: ($health | split(" ")[0]),
+      meetingGuard: (if $mguard == "" then null else $mguard end), voxtypeRunning: $voxRunning, stale: $stale, released: $released, f9: $f9, npuHealth: ($health | split(" ")[0]),
       npuDetail: ($health | sub("^[a-z]+ ?"; "")),
       firmware: $firmware, backend: $backend, onNpu: $onNpu, engine: $engine, last: $last, mode: $mode, rssMb: $rss, npuMb: $npuMb,
       llm: (if $llm == "" then null else ($llmInfo + {name: $llm, ctxSetting: $ctx}) end),
@@ -1241,19 +1252,27 @@ cmd_status() {
   if [[ -d $WHISPER_DIR ]]; then ok "Whisper model $WHISPER present"; else bad "Whisper model $WHISPER not downloaded"; ready=1; fi
   local fw; fw=$(npu_firmware)
   [[ -n $fw ]] && ok "NPU firmware $fw"
+  # One systemctl for Voxtype and the two meeting-guard units (the meeting lines below reuse it).
+  local vst=() mglast vox_up=1
+  mapfile -t vst < <(systemctl --user is-active voxtype.service "$MEETING_PATH" "$MEETING_SVC" 2>/dev/null || true)
+  mglast=$(meeting_guard_last)
+  [[ -f $VOXTYPE_CONFIG ]] && ! voxtype_running "${vst[0]-}" && vox_up=0
+  vox_down() {
+    if [[ $mglast == *" halted "* ]]; then note "Voxtype isn't running (the meeting guard stopped it; see below)"
+    else bad "Voxtype isn't running (voxtype.service ${vst[0]:-inactive}): systemctl --user start voxtype"; ready=1; fi
+  }
   case $(voxtype_backend) in
     remote) if voxtype_points_here; then
         if ((released && !up)) && voxtype_on_npu; then bad "Voxtype still sends dictation to the released NPU, so it fails: run 'amd-npu resume'"
-        elif voxtype_on_npu; then ok "Voxtype dictates on the NPU"
+        elif voxtype_on_npu; then if ((vox_up)); then ok "Voxtype dictates on the NPU"; else vox_down; fi
         else note "$(not_on_npu_note)"; ready=1; fi
       else note "Voxtype uses another remote server ($(voxtype_cfg get remote_endpoint))"; ready=1; fi ;;
     -) note "Voxtype not set up" ;;
-    *) note "Voxtype dictates on its CPU model"; [[ $(mode) == exclusive ]] || ready=1 ;;
+    *) if ((vox_up)); then note "Voxtype dictates on its CPU model"; else vox_down; fi; [[ $(mode) == exclusive ]] || ready=1 ;;
   esac
   if voxtype_points_here; then
     meeting_facts
-    local mg=() last
-    mapfile -t mg < <(systemctl --user is-active "$MEETING_PATH" "$MEETING_SVC" 2>/dev/null || true)
+    local mg=("${vst[1]-}" "${vst[2]-}") last
     if [[ ${mg[0]-} == active ]]; then ok "Meeting guard on ($MEETING_PATH): a Voxtype meeting is stopped as it starts if port $PORT isn't this account's"
     elif ((MG_ON)); then bad "Meeting guard not running ($MEETING_PATH ${mg[0]:-missing}): run 'amd-npu enable'"; ready=1
     else note "Meeting guard not running ($MEETING_PATH); Voxtype's meetings are off, so nothing is exposed ('amd-npu enable' starts it)"; fi
@@ -1264,13 +1283,13 @@ cmd_status() {
       [[ -n $MG_CHUNK ]] && (( 10#$MG_CHUNK < 15 )) &&
         warn "Voxtype's meeting.chunk_duration_secs is $MG_CHUNK: the first audio is sent that many seconds after recording starts, and a slow meeting start (an ML diarizer loading) can use up that margin before the guard runs. Keep it at 15 or more (default 30)"
     fi
-    last=$(meeting_guard_last)
+    last=$mglast
     if [[ -n $last ]]; then
       local -a lastf; read -r -a lastf <<<"$last"
       local why="nothing held port $PORT for this account"; [[ ${lastf[2]} == other ]] && why="another account held port $PORT"
       local discard; discard="voxtype meeting recover --discard $([[ ${lastf[3]} == - ]] && echo '<id>' || echo "${lastf[3]}")"
       if [[ ${lastf[1]} == failed ]]; then bad "At ${lastf[0]} the meeting guard couldn't stop a Voxtype meeting ($why): journalctl --user -u $MEETING_SVC"; ready=1
-      elif [[ ${lastf[1]} == halted ]] && ! systemctl --user is-active --quiet voxtype.service; then
+      elif [[ ${lastf[1]} == halted ]] && ((!vox_up)); then
         bad "At ${lastf[0]} the meeting guard stopped Voxtype ($why, and a meeting started again after its restart). Voxtype stays stopped, dictation too: once this is green, run systemctl --user start voxtype. Delete the leftovers with $discard; don't press Finish on Voxtype's notice (it would send any kept audio)"; ready=1
       else
         [[ ${lastf[1]} == late ]] && warn "At ${lastf[0]} a Voxtype meeting started again within 2 minutes of the meeting guard's kill, and Voxtype couldn't be left stopped safely, so it restarted: end the call or turn auto-record off"

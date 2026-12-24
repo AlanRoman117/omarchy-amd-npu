@@ -202,7 +202,16 @@ because only NPU dictations are counted.
     0, since a live daemon would get SIGTERM and send the tail; otherwise it SIGKILLs the cgroup again
     and gives up. It's also skipped once 2 s have passed since the kill (gate R1, monotonic clock,
     `HALT_DEADLINE`): a restart slipping in between the MainPID read and the stop would get that
-    SIGTERM. A skip is logged, stamped `late` and notified ("couldn't be left stopped safely"). Voxtype then stays stopped (dictation too) until `systemctl --user start voxtype`.
+    SIGTERM. A skip is logged, stamped `late` and notified ("couldn't be left stopped safely").
+    Voxtype then stays stopped (dictation too) until `systemctl --user start voxtype`. **The real
+    `voxtype.service` then reads `failed`** (ActiveState=failed, Result=signal: its last exit was the
+    SIGKILL), not `inactive` as the transient test unit did; it doesn't auto-restart and `start` works
+    (live test 2026-12-24). `voxtype_running` (bin/amd-npu) treats anything but active/activating/
+    reloading as stopped, unless the pid file names a live voxtype of this account (a daemon outside
+    systemd). While stopped, status replaces "Voxtype dictates on the NPU" (or "on its CPU model")
+    with a note pointing at the halted line, or a red "Voxtype isn't running" when the guard didn't
+    stop it. Voxtype's state comes from one `is-active` batch with the two guard units in `status`,
+    and from the existing batch in `status --json` (`voxtypeRunning`).
   - **Voxtype's "A meeting didn't finish" notice has a Finish button** (`meeting recover --finish`,
     `src/meeting/recover/notify.rs`). After a kill before the first chunk there's nothing to send; with
     `retain_audio = true` and a mid-meeting kill, Finish sends the kept chunk to whoever holds the port,
