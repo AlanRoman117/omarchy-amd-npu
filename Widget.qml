@@ -798,9 +798,11 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.recording ? root.mmss(root.recRemaining) : "\udb81\ude1a"
-    slotSize: root.recording && !vertical ? Style.bar.iconSlot * 2.2 : Style.bar.iconSlot
-    fontSize: root.recording ? Style.font.caption : Style.bar.iconFont
+    text: "\udb81\ude1a"
+    // The shell scales `text` to icon size, so the countdown is a label (it widens
+    // the slot itself). A vertical bar has no room for it: icon only, still red.
+    labelText: root.recording && !vertical ? root.mmss(root.recRemaining) : ""
+    fontSize: root.recording ? Style.font.body : Style.bar.iconFont
     active: root.recWarn
     dimmed: root.status !== "ready" && !root.recording
     tooltipText: root.opened || root.recording ? "" : (root.status === "ready"
