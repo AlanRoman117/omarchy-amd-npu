@@ -155,7 +155,7 @@ power panels:
   back (`amd-npu release` / `resume` do the same). In NPU-only mode, **Share the NPU with dictation**
   brings Whisper back next to the model.
 - **Local model:** when loaded, its name, size, mode, memory (NPU buffers + process) and API address,
-  with **Test LLM** (generation speed), **Chat** and **Unload**. When nothing is loaded, your downloaded models,
+  with **Test LLM** (generation speed), **Chat** and **Unload**. When nothing is loaded and the NPU is on, your downloaded models,
   a Share / NPU only choice, a **Context** size, and **Load** (NPU only asks you to confirm first).
   Context starts at the model's own default (32k for Gemma 4 and Qwen 3.5) and offers 64k, 128k and
   256k up to what the model supports (Gemma 4 E4B: 128k; Gemma 4 12B and Qwen 3.5: 256k; flash models
@@ -330,8 +330,9 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
 - **One bad value can switch the guard off (Voxtype 1.3).** Voxtype reads each top-level table of its
   config on its own, and a single value that doesn't fit its schema (also inside
   `[output.notification]`) turns the whole `[output]` section back to its defaults, including the
-  guard, while `[whisper]` keeps sending to the NPU. `amd-npu doctor` and the card now say so in red
-  ("Guard not active"). Find the value with `voxtype config get output.pre_recording_command --json`
+  guard, while `[whisper]` keeps sending to the NPU. A running Voxtype keeps the `[output]` it
+  started with, so the guard goes off at its next restart. `amd-npu doctor` and the card say so in red
+  right away ("Guard off"). Find the value with `voxtype config get output.pre_recording_command --json`
   and `journalctl --user -u voxtype`.
 - **Plugging a mic in mid-dictation can leave that dictation silent.** Unplugging is fine: PipeWire
   moves the recording to the next mic and it carries on. But when a mic is plugged in (or a wireless

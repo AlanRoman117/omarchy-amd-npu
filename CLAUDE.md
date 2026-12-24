@@ -281,7 +281,7 @@ because only NPU dictations are counted.
   OSD spot (`Style.space(67)` from the bottom). Only the bar instance on `Hyprland.focusedMonitor`
   shows it. 0.15.0: `height_px` is only the GTK4 overlay's; with Voxtype's Quickshell overlay (default
   since 1.2.2) the card is 72 px, picked by reading `$XDG_RUNTIME_DIR/voxtype/osd_frontend`
-  (`Widget.qml:663`, `voxHeight` at :768). `top-center` with `top_margin` > 0.5 is mirrored like
+  (`Widget.qml:673`, `voxHeight` at :777). `top-center` with `top_margin` > 0.5 is mirrored like
   Voxtype does: `y = H * (1 - f) - height`.
 - **Microphone (`Widget.qml`, 0.7.0):** Voxtype's `[audio] device = "default"` (also `pipewire`,
   `pulse`) follows the system default input at record time, so the card shows
@@ -374,6 +374,16 @@ because only NPU dictations are counted.
     about 2.6 GB of RAM back with `qwen3.5:0.8b` loaded; resume takes 1.6 s, and the Voxtype config is
     byte-identical afterwards.
   - `TimeoutStopSec=15` on `amd-npu.service`, 5 on the proxy.
+  - **Released is not broken:** `status` prints no red lines for the stopped server or proxy and
+    `doctor` skips the live request (the socket still has to hold the port; `status` still exits 1).
+    A request on the socket starts the proxy, so it can show either way (which is why `cmd_status` calls
+    `server_up` once, after its `is-active` checks). `doctor` still fails when released and Voxtype
+    points at the NPU, since dictation is broken. A stale marker is checked for: with the server up,
+    status and doctor judge Voxtype and ping as usual; an enabled unit (`release` always disables it,
+    so a `resume` didn't finish) or a failed proxy is red. The card offers model loading and Test
+    dictation only while the server is up (`loadShown`, `testShown`), like the Embeddings switch.
+  - **Last dictation** is `journalctl --grep ... -n 1 --since=-30d` (`last_latency`): a fixed `-n 200`
+    tail lost it after a few Voxtype restarts. ~5 ms CPU, match or not (measured on ~800 entries).
   - `hide-npu` = `bwrap --dev-bind / / --tmpfs /dev/accel --tmpfs /sys/class/accel --die-with-parent`
     (`/dev/dri` and `/dev/kfd` stay).
   - **Test rule: never open `/dev/accel/accel0` from a second process to "test" any of this.** Fake the
