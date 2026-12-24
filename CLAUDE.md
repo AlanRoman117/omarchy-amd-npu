@@ -346,8 +346,10 @@ because only NPU dictations are counted.
     52625 (**PORT TAKEN**). The card shows **Apply plugin update** when `install_stale`.
   - `status --json` used to crash when the proxy was stopped (variables were only set in that
     branch); fixed.
-  - The CLI exports `no_proxy` for 127.0.0.1, the probe uses `curl --noproxy '*'`, and `chat.py` uses
-    `ProxyHandler({})` and strips C0/C1 control characters from model output.
+  - The CLI exports `no_proxy` for 127.0.0.1, the probe uses `curl --noproxy '*'`, and `chat.py`
+    never uses a proxy (it used `ProxyHandler({})`; since the chat-ui work it opens a plain socket)
+    and strips C0/C1 control characters from model output (now also lone surrogates, U+2028/2029
+    and bidi overrides).
   - The card decodes the plugin path (`decodeURIComponent`) and quotes it twice for
     `omarchy-launch-floating-terminal-with-presentation`, which re-runs `"$*"` through `bash -c`.
 - **Driver wedge defence (0.9.0).** On 2026-10-09 a ROCm `llama-server` from another project
@@ -559,20 +561,36 @@ because only NPU dictations are counted.
   - Wrapping is done by the chat, never the terminal. The last column stays empty, so the terminal
     never soft-wraps and the counted column is always right. A word is printed at once and moved
     to the next line if it reaches the edge, so wrapping never delays text. Columns come from
-    `unicodedata` (wide = 2, combining = 0); there is no wcwidth in the standard library.
-  - Only the current row is ever redrawn. Settling words are recoloured in place with `CSI n D`
-    only when every character involved is in `_width_safe` (ASCII to Latin Extended, CJK, Hangul);
-    otherwise the row is redrawn from `\r`. After Ctrl+C it is always redrawn from `\r`, because
-    the tty echoed `^C` where the cursor was (that bug showed up on the real NPU; the pty test now
-    checks it).
+    `unicodedata` (wide = 2, combining = 0, U+FE0F = 1 because grapheme-aware terminals widen the
+    emoji before it); there is no wcwidth in the standard library. The tests' terminal
+    (`tests/vt.py`) has its own hand-written width table, so a width bug in the chat shows up there.
+    Indents are capped (`_cap`) so a wide character always fits; terminals of any width work.
+  - Only the current row is ever redrawn. Words settle from the accent colour as whole words
+    (never mid-word); they are recoloured in place with `CSI n D` only when every character
+    involved is in `_width_safe` (ASCII to Latin Extended, CJK, Hangul), otherwise the row is
+    redrawn from `\r`. Spaces are never "new"; a combining mark is redrawn with the character it
+    sits on.
+  - **During an answer the input terminal's ECHO is off** (`Term.quiet`/`loud`, ISIG kept) and
+    SIGTSTP is ignored. Keys typed meanwhile wait in the tty and reach readline at the next prompt
+    (Enter sends them then); before this, they landed in the middle of the text. With the echo
+    off, Ctrl+C prints no `^C` either (that once doubled letters on the real NPU); the row is still
+    redrawn from `\r` when stdin isn't the terminal. SIGTERM, SIGHUP and SIGQUIT exit through
+    `sys.exit(128 + n)`, so the finally blocks restore the echo, the cursor and the colours;
+    `main()` also restores them on any exit. Test with a pty: `tcgetattr(master)[3] & ECHO`.
   - Resizes: a SIGWINCH handler that only sets a flag, installed **before** `import readline`.
     Readline's C handler chains to whatever was installed when it loaded, so the order keeps both
     working. Installed after, it would replace readline's, and the input line would stop
     following resizes. Don't call `os.get_terminal_size` per token: it measured about 29 µs on a pty.
-  - Streaming is a plain socket in the main thread: `poll()` when an animation frame is due,
-    otherwise a blocking `recv()` with the old 600 s timeout. The chat parses chunked and
-    Content-Length bodies itself; no threads. It sends `Host: 127.0.0.1:52625`, which the
-    proxy's Host check needs, and never uses an environment proxy.
+  - Streaming is a plain socket in the main thread (`Stream`): `poll()` when an animation frame is
+    due, otherwise a blocking `recv()` with the old 600 s timeout; no threads. It sends
+    `Host: 127.0.0.1:52625`, which the proxy's Host check needs, and never uses an environment
+    proxy. The parser (`Reply`, no socket, unit-tested byte by byte) accepts chunked bodies
+    (sizes `^[0-9A-Fa-f]{1,8}$`, CRLF checked), Content-Length (ASCII digits only) or
+    read-to-close, skips 1xx answers, and caps headers at 64 KiB, an unfinished line and a JSON
+    error body at 1 MiB. Anything malformed, cut short or too big ends the answer with
+    "request failed: ...", never silently as a normal end. Events that aren't the expected
+    shapes (non-dict chunks, choices, deltas, non-string text, a non-dict usage, deep nesting) are
+    skipped, and `ask()` catches any exception, so no answer can crash the chat.
   - Errors it shows: HTTP status plus `error.message`; FastFlowLM 1.0.9's plain JSON errors with
     HTTP 200 (for example "Max length reached!" when prefill fails); an error chunk mid-stream
     (`ModelRequestError`). Speeds come from the final chunk's `usage`, which FastFlowLM sends
@@ -580,7 +598,11 @@ because only NPU dictations are counted.
   - Theme: `${XDG_STATE_HOME:-~/.local/state}/omarchy/current/theme/colors.toml` (what
     `omarchy-theme-color` and the shell read), only `#rrggbb` values, `omarchy-theme-color`'s
     fallbacks, re-read when its stat changes (once per message).
-  - Testing: `python3 -I tests/test_chat.py` (about 22 s); watch it with `python3 -I tests/demo.py`.
+  - Theme file: opened `O_NONBLOCK`, read only if it is a regular file of at most 64 KiB, parsed
+    with `tomllib.loads` under `except Exception` (FIFOs, `/dev/zero`, deep nesting all mean no
+    theme).
+  - Testing: `python3 -I tests/test_chat.py` (37 tests, about 40 s); watch it with
+    `python3 -I tests/demo.py`.
     Never point tests at 52625. On the Z13 at 6.4 to 6.8 tok/s (gemma4-it:12b, shared) it used
     0.22 s of CPU per 1000 tokens and about 1.2 writes per token.
   - Screenshots of a test terminal: open it with its own app id and a runtime rule, for example

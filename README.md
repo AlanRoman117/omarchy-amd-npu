@@ -186,7 +186,9 @@ colours. While the model reads your message, three dots pulse; then a cursor fol
 new words appear in the accent colour and settle. To turn the animations off, run
 `amd-npu chat --no-anim` or set `AMD_NPU_CHAT_ANIM=0` (on Omarchy, `hl.env("AMD_NPU_CHAT_ANIM", "0")`
 in `~/.config/hypr/hyprland.lua`, for windows opened after your next login). `NO_COLOR=1` drops the
-colours, and piped output is plain text. It's a local terminal client, so the browser protection
+colours. Piped output is plain text: the header, the `you ›` prompts, the answers and the speed
+lines, with no colour codes. Keys you type during an answer don't show; they wait for the next
+prompt (Enter sends them then). Ctrl+Z is ignored while an answer streams. It's a local terminal client, so the browser protection
 below stays as it is. To open it from a key, bind `omarchy-shell alanroman117.amd-npu chat`.
 
 **While you hold F9**, a countdown shows how long you can keep talking before Voxtype's recording
