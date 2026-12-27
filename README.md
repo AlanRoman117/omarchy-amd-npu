@@ -116,6 +116,17 @@ nothing at all** (no service, guard or setting) and asks you to run it again aft
 card keeps showing **Apply plugin update** until then. Unload, resume and Share also leave Voxtype on
 its CPU model while a meeting runs (moving it would restart it); run `amd-npu enable` after.
 
+After changing Voxtype's settings, `enable` restarts Voxtype once and waits (up to about 10 s) until
+the restarted Voxtype is up and has loaded them: its service is active, its process is new, it has
+written its state file, and it reads its meetings as off. Only then does it start the meeting guard.
+If nothing in Voxtype's settings needed changing, it checks instead that the running Voxtype started
+after its config file last changed.
+If that can't be confirmed it stops there with a red line saying why (exit code 4): the meetings-off
+setting stays (your values are kept for `amd-npu disable`), the guard isn't installed or started, and
+the card keeps **Apply plugin update**. Check `systemctl --user status voxtype`, then run
+`amd-npu enable` again. `disable`, `remove`, `unload`, `resume`, `release` and `load` check the same
+way after their Voxtype restart and exit 4 if it fails (`remove` finishes first).
+
 ## Local models
 
 ```bash
