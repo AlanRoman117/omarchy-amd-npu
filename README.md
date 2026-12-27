@@ -110,6 +110,11 @@ backup). The card shows **Apply plugin update** when that's needed. Updating to 
 version also asks to add the dictation guard to Voxtype (above). Updating from 0.14 or earlier
 installs the meeting guard; `enable` explains it.
 
+`enable` first shows everything it will change (services, the meeting guard, each Voxtype setting)
+and asks once; nothing changes before you answer. **While a Voxtype meeting is in progress it changes
+nothing at all** (no service, guard or setting) and asks you to run it again after the meeting; the
+card keeps showing **Apply plugin update** until then.
+
 ## Local models
 
 ```bash
@@ -242,7 +247,7 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
 | `amd-npu check` | Is this machine supported, and what's installed? |
 | `amd-npu setup-state` | One word for the bar card: `unsupported`, `driver`, `install`, `reboot`, `enable` or `installed` |
 | `amd-npu install` | Installs `xrt`, `xrt-plugin-amdxdna` and `fastflowlm`, and lifts the memlock limit for your account only (sudo; reboot after) |
-| `amd-npu enable [--yes]` | Downloads Whisper (620 MB, asks first), starts `amd-npu.service`, and, after showing the change and asking, points Voxtype at it, switching its engine to Whisper if another one is selected. Your previous Voxtype values are saved. Installs both guards (the dictation guard asks first; the meeting guard changes no Voxtype setting and is explained as it's turned on). Also applies a plugin update's new proxy and service files. Safe to re-run. |
+| `amd-npu enable [--yes]` | Downloads Whisper (620 MB, asks first), starts `amd-npu.service`, and, after showing the change and asking, points Voxtype at it, switching its engine to Whisper if another one is selected. Your previous Voxtype values are saved. Installs both guards (the dictation guard asks first; the meeting guard changes no Voxtype setting and is explained as it's turned on). Also applies a plugin update's new proxy and service files. It shows all of this first and asks once (`--yes` skips the question), and changes nothing while a Voxtype meeting is in progress. Safe to re-run. |
 | `amd-npu status [--json]` | Server, Whisper, firmware, Voxtype backend, last dictation, loaded model, memory |
 | `amd-npu doctor` | `status`, browser-protection checks, and a live transcription request |
 | `amd-npu ping` | Quiet Whisper check: `ok <seconds>` or `fail <reason>` |

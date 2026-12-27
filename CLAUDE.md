@@ -30,6 +30,8 @@ unless told otherwise, so `unload`, `resume` and `enable` don't drop it.
 
 ## Current state (2026-12-27)
 
+- 0.15.3: `enable` defers while a Voxtype meeting runs and shows its whole effect before one question
+  (HANCORE's Medium on 02f4352; see "Upgrade order" below).
 - 0.15.2: Voxtype meetings aren't supported on the NPU; they fail closed (HANCORE's Medium on 335e6fb,
   see "Meetings aren't supported" below). 0.16 plans a recipient-verifying transport (to-do.md).
 - 0.15.1: HANCORE's two Mediums on ff756c7 (marketplace review omacom/omarchy-plugin-marketplace#19624):
@@ -194,6 +196,32 @@ because only NPU dictations are counted.
   stopping the socket (`systemctl --user stop amd-npu-proxy.socket amd-npu-proxy.service`), then
   `voxtype record start`: the log shows "pre_recording hook failed ... nothing holds port 52625 for this account" and the
   state is idle ~50 ms after the hook (0.15.0; it was 2 s before, see Voxtype 1.3.0). Restart the socket after.
+- **Upgrade order (0.15.3, HANCORE's Medium on 02f4352):** "Applying the update starts the new guard
+  before the meeting prompt … the guard can stop the meeting and delete its untranscribed spool before
+  the user makes a choice." Now `cmd_enable`:
+  1. `enable_defer_if_meeting` first, read-only: `meeting_in_progress` says yes when a Voxtype daemon
+     is alive (pid file, or `voxtype.service` active) and the start trigger exists, `meeting_state` is
+     recording/paused/finalizing or unreadable, the meeting spool holds audio, or `state_file` is
+     disabled with meetings on (can't tell). A stale state with no daemon is no meeting. Yes means:
+     nothing installed, copied, reloaded, started, run or edited, exit 3, `install_stale` stays true
+     (the card keeps Apply plugin update). An older 0.15.0/0.15.1 guard keeps running as it was (it
+     only kills when the port isn't ours). The message names the stale-state case (1.4.1 after a
+     failed resume): restart Voxtype only if no meeting runs.
+  2. Read-only checks, the Whisper download (its own question), then `enable_plan`: services and the
+     socket's stop hook, the meeting guard and what it does, each Voxtype change, and what "no" means.
+  3. One `confirm "Apply these changes?"` (`--yes` accepts; the card opens enable in a terminal
+     without it). No = `enable_decline`: nothing changes, except Voxtype on the NPU with meetings on
+     goes to its CPU model (M1); no guard units are installed (with Voxtype off the NPU they'd do
+     nothing, and "no" should mean no change). Then the meeting check again (a meeting may have
+     started while the question waited).
+  4. Server units, proxy, dictation guard, server restart; then `enable_voxtype` (no questions: meetings
+     off first, then [whisper]/engine, the dictation guard); then one Voxtype restart; then
+     `meeting_guard_on` installs its own units and script and starts the path unit, last. The script is
+     copied only there: an older guard's running path unit would otherwise run the new file at once.
+     A daemon-reload with a changed socket file doesn't restart the socket (tested in 0.15.1).
+  The single question replaces the old per-item questions (engine, point at the NPU, meetings, the
+  dictation guard): it's all or nothing now. Tests run a full `enable` with stand-ins
+  (`systemd-run`, `pacman`, `flm`, `curl`) where `amd-npu check` passes.
 - **Meetings aren't supported (0.15.2, 2026-12-27; HANCORE's Medium on 335e6fb, #19624).** HANCORE:
   "Keep the meeting service change blocked until each recording request verifies its recipient or the
   recording path fails closed." Voxtype sends every meeting chunk over plain HTTP with no hook per
