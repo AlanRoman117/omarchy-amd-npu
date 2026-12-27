@@ -18,6 +18,7 @@ score=$(systemd-analyze security --user --offline=true "$S" 2>/dev/null | grep -
 echo "       exposure $score"
 check "sandbox exposure at most 2.0 (the proxy is 1.6)" awk -v s="$score" 'BEGIN { exit !(s != "" && s <= 2.0) }'
 check "watches %t/voxtype/meeting_state with PathChanged" grep -qx 'PathChanged=%t/voxtype/meeting_state' "$P"
+check "and the meeting_start trigger (0.15.2: a start is caught before the meeting is built)" grep -qx 'PathChanged=%t/voxtype/meeting_start' "$P"
 check "path unit starts with the user manager (paths.target)" grep -qx 'WantedBy=paths.target' "$P"
 check "no start limit (a burst of meeting events would fail the path unit for good)" grep -qx 'StartLimitIntervalSec=0' "$S"
 check "oneshot running python3 -I" grep -qx 'ExecStart=/usr/bin/python3 -I %h/.local/share/amd-npu/meeting-guard.py' "$S"

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Test stand-in: logs the notice instead of showing it on the desktop.
+[ -n "$FAKE_LOG" ] && printf 'omarchy-notification-send %s\n' "$*" >>"$FAKE_LOG"
+exit 0

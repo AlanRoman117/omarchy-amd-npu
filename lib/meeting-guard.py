@@ -1,42 +1,48 @@
 #!/usr/bin/env python3
-"""The meeting guard: stops a Voxtype meeting at once when its audio could reach another account.
+"""The meeting guard: Voxtype meetings aren't supported with the NPU plugin, so it stops any meeting
+that would send to our port, at its start (0.15.2, HANCORE's review of 0.15.1).
+
+Why: Voxtype sends meeting audio over plain HTTP to 127.0.0.1:52625 and can't verify who answers.
+Dictation is checked as each recording starts (the dictation guard) and the chat checks each request,
+but Voxtype offers no hook for each meeting request, so a meeting's later requests could reach a
+listener that changed after its start. Until a recipient-verifying transport exists (planned: a
+privileged port handed over a Unix socket), meetings fail closed: whoever holds the port.
 
 Run by amd-npu-meeting-guard.service, which amd-npu-meeting-guard.path starts whenever Voxtype
-writes $XDG_RUNTIME_DIR/voxtype/meeting_state (it does that as a meeting starts, pauses, resumes,
-finishes and ends). Voxtype has no pre-meeting hook, so the dictation guard can't run for meetings,
-and Voxtype sends nothing for the first chunk_duration_secs (30 s by default, 5 s at least): this
-check takes about 50 ms from the write (measured through the path unit, tests/test_meeting_guard.py).
-
-When a meeting is recording, paused or finishing, Voxtype's [whisper] sends to our port, and
-127.0.0.1:52625 isn't held by this account (another account listens there, or nothing does and
-another account could bind it next), it kills the Voxtype daemon with SIGKILL (through a pidfd, after
-re-checking that the PID is still the same voxtype process), then sends a critical notification.
+writes $XDG_RUNTIME_DIR/voxtype/meeting_start (the start trigger every route writes: CLI, tray,
+panel, auto-detect; Voxtype 1.4 keeps it until the meeting is recording or refused) or
+meeting_state (start, pause, resume, finish, end; also a meeting 1.4 carries on after a crash).
+It kills the Voxtype daemon with SIGKILL (through a pidfd, after re-checking that the PID is still
+the same voxtype process), removes Voxtype 1.4's meeting spool, then sends a critical notification.
+Voxtype sends nothing for the first chunk_duration_secs (30 s by default, 5 s at least); the kill
+lands about 50 ms after the write (measured through the path unit, tests/test_meeting_guard.py).
 A second kill within 2 minutes (auto-record starting the meeting again after systemd's restart)
 also stops voxtype.service, which then has no process, so the stop sends nothing; Voxtype stays
-stopped until the user starts it again. SIGKILL is the only stop that sends nothing: `voxtype meeting stop`, SIGTERM and
-`systemctl stop` all transcribe the buffered audio first (Voxtype 1.3.2 source, src/daemon.rs).
+stopped until the user starts it again. SIGKILL is the only stop that sends nothing: `voxtype
+meeting stop`, SIGTERM and `systemctl stop` all transcribe the buffered audio first.
 
-Fails safe. The port check decides; the other two only say whether there's anything to protect:
-  meeting_state  missing or "idle": nothing to do. "recording", "paused", "finalizing": active.
-                 Anything else (unreadable, empty, garbage, too long): unknown, treated as active.
-  [whisper]      http(s) on port 52625 at a loopback or unspecified IP literal (127/8, ::1, 0.0.0.0,
-                 ::, ::ffff:127.x) or at any name (localhost, 127.1, a hosts alias): yes. Another IP
-                 literal: no. Unreadable or unparseable config, or a "no" that may not be what the running daemon uses (the file changed
-                 after it started, it runs with -c, its environment may set VOXTYPE_REMOTE_ENDPOINT
-                 or XDG_CONFIG_HOME, or that can't be checked): unknown, treated as yes.
-  port owner     "own": nothing to do. "other" or "none" (also when /proc/net/tcp can't be read):
-                 unsafe. Checked first after the state, so with our port held nothing else runs.
-So parse noise alone never kills (with our port held nothing happens), and an unknown never lets a
-foreign listener get audio. An unexpected exception falls back to "kill unless the port is ours".
+Decision (fails closed; the port's owner is only reported, never a reason not to act):
+  meeting       meeting_start present, or meeting_state "recording", "paused", "finalizing", or
+                anything else but missing/"idle" (unreadable, empty, garbage, too long): a meeting.
+  [whisper]     http(s) on port 52625 at a loopback or unspecified IP literal (127/8, ::1, 0.0.0.0,
+                ::, ::ffff:127.x) or at any name (localhost, 127.1, a hosts alias): yes. Another IP
+                literal: no. Unreadable or unparseable config, or a "no" that may not be what the
+                running daemon uses (the file changed after it started, it runs with -c, its
+                environment may set VOXTYPE_REMOTE_ENDPOINT or XDG_CONFIG_HOME, or that can't be
+                checked): unknown, treated as yes.
+A meeting that would (or might) send here is killed. An unexpected exception kills Voxtype too.
+
+The socket-stop modes (--socket-stop, --socket-stopped; amd-npu-proxy.socket's ExecStopPre/Post) are
+best-effort defence in depth for dictation: they stop Voxtype if it is mid-dictation (or, in a race,
+mid-meeting) when the port is about to be released. They protect nothing on their own.
 
 Events while this runs are lost by systemd (a path unit stops watching while its service runs), so
-it re-reads meeting_state before exiting and checks again if it changed. A meeting_state left over
+it re-reads both files before exiting and checks again if they changed. A meeting_state left over
 from a killed daemon is harmless: with no live daemon there's nothing to stop, and it only logs
-that (Voxtype resets the file itself on its next start, when it marks the meeting interrupted; the
-guard never writes Voxtype's files). Notifications: at most one a minute, except "couldn't stop".
+that. Notifications: at most one a minute, except "couldn't stop" and "Voxtype stopped".
 
 Needs XDG_RUNTIME_DIR (the user manager sets it); without it, it exits rather than use /tmp.
-Stdlib only, no arguments, always exits 0 (the journal has the details).
+Stdlib only, always exits 0 (the journal has the details).
 """
 
 import ipaddress
@@ -122,12 +128,14 @@ def read_state(path):
 
 
 def snapshot(path):
-    """What meeting_state looks like now, to see whether it changed while we ran."""
+    """What meeting_state (and the start trigger beside it) look like now, to see whether either
+    changed while we ran."""
+    trigger = os.path.lexists(os.path.join(os.path.dirname(path), START_TRIGGER))
     try:
         st, data = read_small(path)
-        return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, data)
+        return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, data, trigger)
     except OSError as e:
-        return ("error", e.errno)
+        return ("error", e.errno, trigger)
 
 
 # --- port 52625 ------------------------------------------------------------------------------
@@ -365,19 +373,53 @@ def points_here(pids, start_ns):
 
 # --- decision and action -----------------------------------------------------------------------
 
+START_TRIGGER = "meeting_start"
+
+
 def evaluate():
-    """{"kill": bool, ...} for the current meeting_state."""
+    """{"kill": bool, ...}: a meeting starting or running that would send here is killed, whoever
+    holds the port (meetings aren't supported: their requests can't verify their recipient)."""
     kind, word, mid = read_state(os.path.join(voxtype_dir(), "meeting_state"))
     d = {"kill": False, "kind": kind, "word": word, "id": mid, "owner": None, "points": None, "pids": []}
     if kind in ("missing", "idle"):
-        return d
-    d["owner"] = port_owner()
-    if d["owner"] == "own":
-        return d
+        # Voxtype 1.4 keeps the start trigger until the meeting records or is refused, so a start is
+        # caught before capture and the meeting are even built (1.3.2 removes it at once).
+        if not os.path.lexists(os.path.join(voxtype_dir(), START_TRIGGER)):
+            return d
+        d["kind"], d["word"] = "starting", START_TRIGGER
+    d["owner"] = port_owner()  # reported only
     d["pids"], start_ns = find_daemon()
+    if d["kind"] == "starting" and daemon_refuses_meetings(d["pids"], start_ns):
+        d["refused"] = True  # gate R1: Voxtype's daemon refuses the start itself
+        return d
     d["points"] = points_here(d["pids"], start_ns)
     d["kill"] = d["points"] != "no"
     return d
+
+
+def daemon_refuses_meetings(pids, start_ns):
+    """True only if the running daemon surely has [meeting] enabled = false (or unset: Voxtype's
+    default), so it refuses a start trigger itself (src/daemon.rs check before start_meeting): the
+    config says so, is a plain bool, and hasn't changed since that daemon started, which reads its
+    config only then; the daemon reads this file (no -c, same XDG_CONFIG_HOME). Anything unsure is
+    False, and the guard kills (fails closed)."""
+    if len(pids) != 1 or start_ns is None:
+        return False
+    try:
+        st = os.stat(config_path())
+        with open(config_path(), "rb") as f:
+            meeting = tomllib.load(f).get("meeting", {})
+    except (OSError, ValueError):
+        return False
+    if not isinstance(meeting, dict) or meeting.get("enabled", False) is not False:
+        return False
+    if max(st.st_mtime_ns, st.st_ctime_ns) > start_ns:
+        return False
+    argv = proc_argv(pids[0])[1:]
+    if any(a in ("-c", "--config") or a.startswith("--config=") for a in argv):
+        return False
+    facts = daemon_env(pids[0])
+    return facts is not None and facts[1]
 
 
 def dictation_state():
@@ -396,12 +438,17 @@ def dictation_state():
         return "unknown", "state_file unreadable"
     if sf.strip().lower() in ("disabled", "none", "off", "false"):
         return "unknown", "state_file disabled"
-    path = os.path.join(voxtype_dir(), "state") if sf.strip().lower() == "auto" else sf
+    auto = sf.strip().lower() == "auto"
+    path = os.path.join(voxtype_dir(), "state") if auto else sf
     try:
         raw = read_small(path)[1]
         word = raw.decode("utf-8").split("\n", 1)[0].strip().lower()
     except FileNotFoundError:
-        return "unknown", "no state file"
+        # Voxtype 1.4 deletes the state file at start and writes it at its first state change, and
+        # every recording writes "recording" before capturing, so a daemon with no file in its own
+        # runtime dir isn't dictating: it has just started (seen live 2026-12-27, when this killed a
+        # Voxtype restarted a few ms earlier). A custom path may simply be unwritable: unknown.
+        return ("idle", "no state file yet") if auto else ("unknown", "no state file")
     except (OSError, UnicodeDecodeError):
         return "unknown", "unreadable"
     if word == "idle":
@@ -433,7 +480,7 @@ def evaluate_socket_stop():
 
 
 def fail_closed():
-    """After an unexpected error: kill unless the port is ours."""
+    """After an unexpected error: kill Voxtype (meetings fail closed). The owner is only reported."""
     try:
         owner = port_owner()
     except Exception:  # noqa: BLE001 - nothing may stop the fallback
@@ -442,7 +489,7 @@ def fail_closed():
         pids = find_daemon()[0]
     except Exception:  # noqa: BLE001
         pids = []
-    return {"kill": owner != "own", "kind": "unknown", "word": "", "id": None, "owner": owner,
+    return {"kill": True, "kind": "unknown", "word": "", "id": None, "owner": owner,
             "points": "unknown", "pids": pids}
 
 
@@ -694,9 +741,8 @@ def act(d):
     prev = read_stamp()
     result, restarts = stop_daemon(d["pids"])
     released = "was released" if d.get("phase") == "post" else "is being released"
-    why = (f"another account is listening on port {PORT}" if d["owner"] == "other"
-           else f"port {PORT} {released} (amd-npu-proxy.socket stopping)" if d["owner"] == "closing"
-           else f"nothing holds port {PORT} for this account (amd-npu-proxy.socket isn't running)")
+    why = (f"port {PORT} {released} (amd-npu-proxy.socket stopping)" if d["owner"] == "closing"
+           else f"meetings aren't supported with the NPU plugin (port {PORT}: {d['owner'] or 'unknown'})")
     what = (f"dictation state {d['word']!r}" if d["kind"] == "dictation"
             else f"meeting_state {d['kind']} {d['word']!r}")
     log(f"{what}, [whisper] sends here: {d['points']}, {why}; daemon pids {d['pids'] or 'none found'}: {result}")
@@ -743,18 +789,14 @@ def act(d):
     write_stamp(result, d, now)
     if result == "failed":
         notify("Meeting audio at risk",
-               f"Voxtype is recording a meeting and {why}, but amd-npu couldn't stop it. Stop it now: "
+               "Voxtype started a meeting, which the NPU plugin can't support (it can't verify who receives "
+               "meeting audio), and amd-npu couldn't stop it. Stop it now: "
                f"systemctl --user kill --signal=SIGKILL {UNIT} ('voxtype meeting stop' would send "
-               "the rest). Then run 'amd-npu doctor'.")
+               "the rest). Then turn meetings off in Voxtype.")
         return
-    first = ("Another account on this computer is listening on port 52625, where Voxtype sends meeting audio."
-             if d["owner"] == "other" else
-             "Nothing holds port 52625 for this account (amd-npu-proxy.socket isn't running), so meeting "
-             "audio could reach another account.")
-    fix = "Run 'amd-npu doctor'." if d["owner"] == "other" else "Run 'amd-npu enable' before the next meeting."
     mid = d["id"] or "<id>"
-    finish = (f" Don't press Finish on Voxtype's \"meeting didn't finish\" notice until 'amd-npu doctor' is green "
-              f"(it would send any kept audio); delete the meeting instead: voxtype meeting recover --discard {mid}")
+    finish = (f" If Voxtype then says a meeting didn't finish, don't press Finish (it would send any kept audio); "
+              f"delete it instead: voxtype meeting recover --discard {mid}")
     if d["owner"] == "closing":
         if d["kind"] == "dictation":
             notify("Dictation stopped",
@@ -764,26 +806,30 @@ def act(d):
         elif result == "halted":
             notify("Voxtype stopped",
                    "Port 52625 was released mid-meeting; Voxtype was stopped first (nothing more was sent) and "
-                   "left stopped so it can't carry the meeting on. Run 'amd-npu enable', then "
+                   "left stopped so it can't carry the meeting on. Voxtype meetings aren't supported with the NPU "
+                   "plugin: turn them off in Voxtype, run 'amd-npu enable', then "
                    f"systemctl --user start voxtype.{finish}")
         else:
             notify("Voxtype stopped",
                    "Port 52625 was being released mid-meeting, so Voxtype was stopped first: nothing more was "
-                   f"sent. It restarts in a few seconds; run 'amd-npu enable' before the next meeting.{finish}")
+                   "sent. It restarts in a few seconds. Voxtype meetings aren't supported with the NPU plugin: "
+                   f"turn them off in Voxtype.{finish}")
         return
+    first = "Voxtype meetings aren't supported with the NPU plugin (it can't verify who receives meeting audio)."
+    stopped = ("The meeting was stopped before its first chunk was due."
+               if d["kind"] == "starting" or d["word"] == "recording" else "The meeting was stopped at once.")
+    fix = "Turn meetings off in Voxtype (or run 'amd-npu enable'), or switch Voxtype to its CPU model first (amd-npu release)."
     if result == "halted":
         notify("Voxtype stopped",
                f"{first} A meeting started again after Voxtype's restart and was stopped a second time, so "
-               f"Voxtype is now stopped (dictation too). {fix} Once it's green, start it again: "
-               f"systemctl --user start voxtype.{finish}")
+               f"Voxtype is now stopped (dictation too). {fix} Then start it again: systemctl --user start voxtype.{finish}")
         return
-    restart = " It restarts in a few seconds." if restarts else ""
+    restart = " Voxtype restarts in a few seconds." if restarts else ""
     if result == "late":
         restart = (" This was the second time in 2 minutes, but Voxtype couldn't be left stopped safely, so it "
                    "restarts in a few seconds and a meeting may start again (the guard stops it again): end the call or turn "
                    "auto-record off.")
-    notify("Meeting recording stopped",
-           f"{first} Voxtype was stopped at once (killed, so the audio it still held isn't sent).{restart} {fix}{finish}")
+    notify("Meeting stopped", f"{first} {stopped} {fix}{restart}{finish}")
 
 
 def main(argv=None):
@@ -812,12 +858,15 @@ def main(argv=None):
         try:
             d = evaluate()
         except Exception as e:  # noqa: BLE001 - a bug must not let a foreign listener get audio
-            log(f"unexpected error ({type(e).__name__}: {e}); deciding by the port alone")
+            log(f"unexpected error ({type(e).__name__}: {e}); stopping Voxtype (meetings fail closed)")
             d = fail_closed()
         if d["kill"]:
             act(d)
             return 0
-        if d["kind"] not in ("missing", "idle"):
+        if d.get("refused"):
+            log("meeting start requested, but Voxtype's [meeting] enabled is false and unchanged since the "
+                "daemon started, so Voxtype refuses it itself; nothing to do")
+        elif d["kind"] not in ("missing", "idle"):
             log(f"meeting {d['word'] or d['kind']!r}: port {PORT} is {d['owner']}, [whisper] sends here: "
                 f"{d['points'] or '-'}; nothing to do")
         if snapshot(path) == before:

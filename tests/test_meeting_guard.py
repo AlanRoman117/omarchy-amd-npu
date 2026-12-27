@@ -209,7 +209,8 @@ class Decisions(Env, unittest.TestCase):
                         self.guard.points_here = lambda pids, start, p=points: p
                         self.guard.find_daemon = lambda: ([], None)
                         d = self.guard.evaluate()
-                        want = kind in ("active", "unknown") and owner != "own" and points != "no"
+                        # 0.15.2: meetings fail closed, whoever holds the port
+                        want = kind in ("active", "unknown") and points != "no"
                         self.assertEqual(d["kill"], want)
                         n += 1
         self.assertEqual(n, len(self.STATES) * 9)
@@ -221,9 +222,11 @@ class Decisions(Env, unittest.TestCase):
         self.assertEqual(self.guard.read_state(os.path.join(self.vdir, "meeting_state"))[2],
                          "0193f2a1-7c3e-7d5b-9f00-1a2b3c4d5e6f")
 
-    def test_fuzz_state_never_raises_and_own_port_never_kills(self):
+    def test_fuzz_state_never_raises_and_only_idle_spares(self):
         rng = random.Random(1234)
         self.guard.port_owner = lambda: "own"
+        self.guard.points_here = lambda pids, start: "yes"
+        self.guard.find_daemon = lambda: ([], None)
         for _ in range(500):
             data = bytes(rng.randrange(256) for _ in range(rng.randrange(0, 64)))
             if rng.random() < 0.3:
@@ -231,7 +234,7 @@ class Decisions(Env, unittest.TestCase):
             self.write_state(data)
             kind = self.guard.read_state(os.path.join(self.vdir, "meeting_state"))[0]
             self.assertIn(kind, ("idle", "active", "unknown"))
-            self.assertFalse(self.guard.evaluate()["kill"])
+            self.assertEqual(self.guard.evaluate()["kill"], kind != "idle")
 
 
 class PortOwner(Env, unittest.TestCase):
@@ -469,10 +472,12 @@ class Actions(Env, unittest.TestCase):
         self.assertIsNotNone(stub.wait(timeout=2))
         calls = self.calls()
         self.assertIn("systemctl --user kill --signal=SIGKILL amd-npu-meeting-guard-test-nonexistent.service", calls)
-        self.assertIn("Meeting recording stopped", calls)
+        self.assertIn("Meeting stopped", calls)
         self.assertIn("voxtype meeting recover --discard 3f2a-11", calls)
-        self.assertIn("Nothing holds port 52625", calls)
-        self.assertIn("Don't press Finish", calls)
+        self.assertIn("Voxtype meetings aren't supported with the NPU plugin (it can't verify who receives meeting "
+                      "audio). The meeting was stopped before its first chunk was due. Turn meetings off in Voxtype "
+                      "(or run 'amd-npu enable'), or switch Voxtype to its CPU model first (amd-npu release).", calls)
+        self.assertIn("don't press Finish", calls)
         self.assertNotIn("systemctl --user stop", calls)  # a first kill never stops the service
         with open(self.stamp) as f:
             parts = f.read().split()
@@ -487,16 +492,118 @@ class Actions(Env, unittest.TestCase):
         self.write_state(b"paused\nabc")
         self.run_main()
         stub.wait(timeout=2)
-        self.assertIn("Another account on this computer is listening on port 52625", self.calls())
+        self.assertIn("Voxtype meetings aren't supported with the NPU plugin", self.calls())
+        self.assertIn("The meeting was stopped at once.", self.calls())  # paused: not "before any audio"
 
-    def test_own_port_does_nothing(self):
+    def test_own_port_still_kills(self):
+        """0.15.2: meetings fail closed even with our own port held (HANCORE's review of 0.15.1)."""
         self.set_owner("own")
         stub = self.start_stub()
         self.write_state(b"recording\nabc")
         self.run_main()
+        self.assertEqual(stub.wait(timeout=2), -9)
+        self.assertIn("meetings aren't supported with the NPU plugin (port 52625: own)", self.err.getvalue())
+        with open(self.stamp) as f:
+            self.assertEqual(f.read().split()[2], "own")
+
+    def test_start_trigger_kills_before_the_meeting_is_built(self):
+        """Voxtype 1.4 keeps meeting_start until the meeting records: a start is caught on the trigger."""
+        for owner in ("own", "other", "none"):
+            with self.subTest(owner):
+                self.set_owner(owner)
+                stub = self.start_stub()
+                with open(os.path.join(self.vdir, "meeting_start"), "w") as f:
+                    f.write("Standup")
+                self.run_main()
+                self.assertEqual(stub.wait(timeout=2), -9)
+                os.unlink(os.path.join(self.vdir, "meeting_start"))
+        self.assertIn("meeting_state starting 'meeting_start'", self.err.getvalue())
+        self.assertIn("The meeting was stopped before its first chunk was due.", self.calls())
+
+    def r1_setup(self, meeting_lines):
+        """A config with the given [meeting] lines, written before the stub daemon starts."""
+        with open(os.path.join(self.cfg_home, "voxtype", "config.toml"), "w") as f:
+            f.write("[whisper]\n" + OURS + "\n[meeting]\n" + meeting_lines)
+        time.sleep(0.02)
+        stub = self.start_stub()
+        open(os.path.join(self.vdir, "meeting_start"), "w").close()
+        self.guard.daemon_env = lambda pid: (None, True)
+        return stub
+
+    def test_r1_trigger_spared_when_the_daemon_refuses_meetings(self):
+        for lines in ("enabled = false\n", ""):  # false, or unset (Voxtype's default)
+            with self.subTest(lines=lines):
+                stub = self.r1_setup(lines)
+                self.run_main()
+                time.sleep(0.1)
+                self.assertIsNone(stub.poll())
+                self.assertIn("Voxtype refuses it itself", self.err.getvalue())
+                os.kill(stub.pid, 9)
+                stub.wait()
+                os.unlink(os.path.join(self.vdir, "meeting_start"))
+
+    def test_r1_any_doubt_still_kills(self):
+        cases = {
+            "enabled = true": lambda: None,
+            "config edited after the daemon started": lambda: os.utime(os.path.join(self.cfg_home, "voxtype", "config.toml")),
+            "daemon on another config": "args",
+            "daemon environment unknown": "env",
+            "a non-bool value": "bad",
+        }
+        for name, how in cases.items():
+            with self.subTest(name):
+                lines = "enabled = true\n" if name == "enabled = true" else ('enabled = "no"\n' if how == "bad" else "enabled = false\n")
+                if how == "args":
+                    with open(os.path.join(self.cfg_home, "voxtype", "config.toml"), "w") as f:
+                        f.write("[whisper]\n" + OURS + "\n[meeting]\n" + lines)
+                    time.sleep(0.02)
+                    stub = self.start_stub("-c", "/elsewhere.toml")
+                    open(os.path.join(self.vdir, "meeting_start"), "w").close()
+                    self.guard.daemon_env = lambda pid: (None, True)
+                else:
+                    stub = self.r1_setup(lines)
+                    if callable(how):
+                        time.sleep(0.02)
+                        how()
+                    if how == "env":
+                        self.guard.daemon_env = lambda pid: None
+                self.run_main()
+                self.assertEqual(stub.wait(timeout=2), -9)
+                os.unlink(os.path.join(self.vdir, "meeting_start"))
+
+    def test_r1_never_spares_a_recording_meeting(self):
+        stub = self.r1_setup("enabled = false\n")
+        os.unlink(os.path.join(self.vdir, "meeting_start"))
+        self.write_state(b"recording\nabc")  # it is recording: the daemon didn't refuse
+        self.run_main()
+        self.assertEqual(stub.wait(timeout=2), -9)
+
+    def test_start_trigger_not_pointed_here_does_nothing(self):
+        self.write_config('mode = "local"')
+        time.sleep(0.02)
+        stub = self.start_stub()
+        open(os.path.join(self.vdir, "meeting_start"), "w").close()
+        self.guard.daemon_env = lambda pid: (None, True)
+        self.run_main()
         time.sleep(0.1)
         self.assertIsNone(stub.poll())
-        self.assertEqual(self.calls(), "")
+
+    def test_trigger_written_during_the_run_is_checked(self):
+        stub = self.start_stub()
+        self.write_state(b"idle")
+        real = self.guard.evaluate
+        rounds = []
+
+        def evaluate_then_trigger():
+            d = real()
+            if not rounds:
+                open(os.path.join(self.vdir, "meeting_start"), "w").close()  # lands after our check
+            rounds.append(d["kill"])
+            return d
+        self.guard.evaluate = evaluate_then_trigger
+        self.run_main()
+        self.assertEqual(stub.wait(timeout=2), -9)
+        self.assertEqual(rounds, [False, True])  # the re-read saw the trigger
 
     def test_not_pointed_here_does_nothing(self):
         self.write_config('mode = "local"')
@@ -625,7 +732,7 @@ class Actions(Env, unittest.TestCase):
             os.environ["FAKE_MAINPID"] = str(int(f.read()) + 1)  # never a live process
         self.write_state(b"finalizing\nabc")
         self.run_main()
-        self.assertIn("Meeting recording stopped", self.calls())
+        self.assertIn("Meeting stopped", self.calls())
 
     def test_exception_fails_closed(self):
         stub = self.start_stub()
@@ -636,9 +743,9 @@ class Actions(Env, unittest.TestCase):
         self.guard.read_state = boom
         self.run_main()
         stub.wait(timeout=2)
-        self.assertIn("deciding by the port alone", self.err.getvalue())
+        self.assertIn("stopping Voxtype (meetings fail closed)", self.err.getvalue())
 
-    def test_exception_with_own_port_does_nothing(self):
+    def test_exception_with_own_port_kills_too(self):
         self.set_owner("own")
         stub = self.start_stub()
 
@@ -646,8 +753,7 @@ class Actions(Env, unittest.TestCase):
             raise RuntimeError("simulated bug")
         self.guard.read_state = boom
         self.run_main()
-        time.sleep(0.1)
-        self.assertIsNone(stub.poll())
+        self.assertEqual(stub.wait(timeout=2), -9)
 
     def test_change_during_the_run_is_checked(self):
         stub = self.start_stub()
@@ -704,7 +810,7 @@ class Repeat(Env, unittest.TestCase):
         self.assertEqual(self.stamp_fields()[1], "halted")
         self.assertIn("notify-send -u critical -a AMD NPU Voxtype stopped", calls)  # not rate-limited
         self.assertIn("systemctl --user start voxtype", calls)
-        self.assertIn("Don't press Finish", calls)
+        self.assertIn("don't press Finish", calls)
         self.assertEqual(calls.count("notify-send"), 2)
 
     def test_a_kill_after_a_halt_halts_again(self):
@@ -801,7 +907,9 @@ class Voxtype14(Env, unittest.TestCase):
         self.assertIn("meeting spool (audio a restarted Voxtype 1.4 would send first): removed", self.err.getvalue())
 
     def test_no_kill_keeps_the_spool(self):
-        self.set_owner("own")
+        self.write_config('mode = "local"')  # not sending here: nothing to stop
+        time.sleep(0.02)
+        self.guard.daemon_env = lambda pid: (None, True)
         stub = self.start_stub()
         self.make_spool()
         self.write_state(b"recording\nabc")
@@ -1006,7 +1114,7 @@ class SocketStop(Env, unittest.TestCase):
         self.assertIn("systemctl --user stop amd-npu-meeting-guard-test-nonexistent.service", calls)
         self.assertIn("Port 52625 was released mid-meeting; Voxtype was stopped first (nothing more was sent) and "
                       "left stopped so it can't carry the meeting on", calls)
-        self.assertIn("Don't press Finish", calls)
+        self.assertIn("don't press Finish", calls)
         self.assertNotIn("second kill", self.err.getvalue())
         with open(self.stamp) as f:
             self.assertEqual(f.read().split()[1:3] + [None], ["halted", "closing", None])
@@ -1045,13 +1153,15 @@ class SocketStop(Env, unittest.TestCase):
         self.assertIsNone(stub.poll())
 
     def test_unknown_dictation_state_counts_as_busy(self):
-        for setup in ("missing", "disabled", "garbage"):
+        for setup in ("custom path missing", "disabled", "garbage"):
             with self.subTest(setup):
                 stub = self.start_stub()
                 if os.path.exists(self.dictation):
                     os.unlink(self.dictation)
                 if setup == "disabled":
                     self.write_config(OURS, extra='state_file = "disabled"\n')
+                elif setup == "custom path missing":
+                    self.write_config(OURS, extra=f'state_file = "{self.tmp}/nowhere/state"\n')
                 else:
                     self.write_config(OURS)
                 if setup == "garbage":
@@ -1059,6 +1169,35 @@ class SocketStop(Env, unittest.TestCase):
                         f.write(b"\xff\xfe")
                 self.run_mode()
                 self.assertEqual(stub.wait(timeout=2), -9)
+
+    def test_a_daemon_without_its_state_file_yet_is_idle(self):
+        """Live 2026-12-27: disable restarted Voxtype, then the socket stop met a daemon a few ms old
+        (1.4 deletes the state file at start) and killed it. No file in the runtime dir = not dictating."""
+        stub = self.start_stub()
+        if os.path.exists(self.dictation):
+            os.unlink(self.dictation)
+        self.run_mode()
+        time.sleep(0.1)
+        self.assertIsNone(stub.poll())
+
+    def test_disable_order_config_local_fresh_daemon(self):
+        """The disable case itself: config already local, written in the same instant the daemon
+        started (points-here "unknown"), no state file: not killed."""
+        self.write_config('mode = "local"')
+        stub = self.start_stub()  # started right after the write: the start-time test can't order them
+        os.utime(os.path.join(self.cfg_home, "voxtype", "config.toml"))
+        if os.path.exists(self.dictation):
+            os.unlink(self.dictation)
+        self.run_mode()
+        time.sleep(0.1)
+        self.assertIsNone(stub.poll())
+
+    def test_mid_dictation_pointing_here_is_still_killed(self):
+        stub = self.start_stub()
+        with open(self.dictation, "w") as f:
+            f.write("recording")
+        self.run_mode()
+        self.assertEqual(stub.wait(timeout=2), -9)
 
     def test_custom_state_file_path(self):
         path = os.path.join(self.tmp, "my-state")
@@ -1209,7 +1348,10 @@ class SystemdPath(unittest.TestCase):
                "FAKE_LOG": cls.log, "MG_PROC_NET": f"{cls.tcp}:{cls.tcp6}", "MG_ALLOWED_FILE": cls.allowed,
                "MG_TIMES": cls.times, "MG_GUARD": GUARD_PATH}
         cmd = ["systemd-run", "--user", "--quiet", f"--unit={cls.unit}",
-               f"--path-property=PathChanged={cls.runtime}/voxtype/meeting_state",
+               # the real path unit's watches, on the test's runtime dir
+               *[f"--path-property={line.strip().replace('%t', cls.runtime)}"
+                 for line in open(os.path.join(ROOT, "systemd", "amd-npu-meeting-guard.path"))
+                 if line.startswith("PathChanged=")],
                "-p", "StartLimitIntervalSec=0", "--service-type=oneshot"]
         cls.rtdir = f"amd-npu-mg-test-{os.getpid()}"
         cls.stamp = os.path.join(real_rt, cls.rtdir, "last")
@@ -1289,28 +1431,43 @@ class SystemdPath(unittest.TestCase):
         self.assertLess(max(decide), 300)
         self.assertEqual(self.path_state(), "active")
 
-    def test_2_own_port_and_a_burst(self):
+    def test_2_a_burst_then_a_meeting_with_our_own_port(self):
         self.set_owner("own")
         p = self.stub()
         for i in range(15):  # more than the default start limit of 5 in 10 s
-            self.write(p, "paused\\nb" if i % 2 else "recording\\nb")
+            self.write(p, "idle" if i % 2 else "idle\\n")  # each a change, none a meeting
             time.sleep(0.12)
         self.wait_idle()
         self.assertIsNone(p.poll())
         self.assertEqual(self.path_state(), "active")
-        self.set_owner("other")
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self.stamp)  # test 1's notice rate-limits
-        self.write(p, "recording\\nb")
+        self.write(p, "recording\\nb")  # our port, still killed: meetings fail closed
         p.wait(timeout=3)
         self.wait_idle()
         with open(self.log) as f:
-            self.assertIn("Another account", f.read())
+            self.assertIn("Voxtype meetings aren't supported with the NPU plugin", f.read())
+
+    def test_5_start_trigger_through_the_path_unit(self):
+        self.set_owner("own")
+        p = self.stub()
+        open(self.times, "w").close()
+        t0 = time.monotonic_ns()
+        with open(os.path.join(self.runtime, "voxtype", "meeting_start"), "w") as f:
+            f.write("Standup")
+        p.wait(timeout=3)
+        self.wait_idle()
+        with open(self.times) as f:
+            decide = [int(line.split()[1]) for line in f if line.startswith("decide")]
+        self.assertTrue(decide)
+        sys.stderr.write(f"\n  start trigger: kill decided {(decide[0] - t0) / 1e6:.1f} ms after meeting_start was written\n")
+        self.assertLess(decide[0] - t0, 300_000_000)
+        os.unlink(os.path.join(self.runtime, "voxtype", "meeting_start"))
 
     def test_4_socket_stop_kills_before_the_port_is_released(self):
         """A runtime test socket (in $XDG_RUNTIME_DIR/systemd/user, removed afterwards) with the real
         unit's ExecStopPre=/ExecStopPost= pointed at the harness: stopping it kills a stub daemon that
-        is mid-meeting while the port is still bound."""
+        is mid-dictation while the port is still bound."""
         port = 47000 + os.getpid() % 1500 + 300
         self.assertTrue(47000 <= port <= 49000)
         name = f"amd-npu-mg-socktest-{os.getpid()}"
@@ -1350,8 +1507,10 @@ class SystemdPath(unittest.TestCase):
         subprocess.run(["systemctl", "--user", "start", f"{name}.socket"], check=True)
         self.set_owner("own")  # the port is ours until the socket goes: the guard must not need "other"
         p = self.stub()
-        self.write(p, "recording\\nsock")  # the path unit's guard sees our port: nothing to do
-        self.wait_idle()
+        # Mid-dictation (the hooks' remaining job; a meeting is stopped at its start anyway).
+        with open(os.path.join(self.runtime, "voxtype", "state"), "w") as f:
+            f.write("recording")
+        time.sleep(0.2)
         self.assertIsNone(p.poll())
         open(self.times, "w").close()
         subprocess.run(["systemctl", "--user", "stop", f"{name}.socket"], check=True)

@@ -76,13 +76,31 @@ Follow-up tests:
 - [ ] Does the daemon apply a changed `max_duration_secs` without a restart? (The card follows it live.)
 - [ ] A non-English `language` clip: does FastFlowLM honour `language`?
 - [ ] Re-run the checks on Voxtype 1.3.2 (the meeting code was read for 1.3.2; the rest of the round was 1.3.0).
-- [ ] One Voxtype restart per command (`disable` and `enable` restart it twice).
+- [x] One Voxtype restart per command (0.15.2: `voxtype_restart` defers, `voxtype_restart_flush` restarts once, after clearing the start limit).
 - [ ] Don't record our own endpoint as the "original" `[whisper]` (old installs hold `mode local` plus our endpoint).
 - [x] Retake the README screenshots in Jade Horse (done 2026-12-24; the two model shots stay Osaka Jade, still accurate).
 - [ ] Card meeting UI (the state file stays idle; use `meeting_state`): only if a user asks.
 - [ ] Trim long silence at the start and end of a dictation in the proxy before Whisper sees it. A 32 s
       hold-to-talk with ~15 s of quiet came back as `*Made to the end*` x3 (Whisper fills a mostly non-speech
       30 s window with sound tags); the same card read in 17 s was perfect. Never clip quiet speech; saves NPU time too.
+
+## Next: 0.16, a transport that verifies every request (so meetings can come back)
+Meetings fail closed since 0.15.2 because Voxtype can't verify who answers on 127.0.0.1:52625. Plan:
+- [ ] A **system** socket unit (root, installed by `amd-npu install`) listening on a **privileged loopback
+      port** (below 1024; `/proc/sys/net/ipv4/ip_unprivileged_port_start` is 1024 here), so no other
+      account can ever bind it, before or after login.
+- [ ] It hands each connection to this user: `systemd-socket-proxyd` (or a tiny equivalent) running **as
+      the user**, forwarding to a **0700 Unix socket in `%t`** that the user's proxy listens on (the
+      Unix socket's permissions decide who can listen; no TCP port of ours is left for anyone to take).
+- [ ] **Fail closed at both hops:** if the Unix socket is missing or not owned by this UID, the
+      connection is refused (never forwarded elsewhere); the user proxy keeps its peer and upstream
+      checks.
+- [ ] Voxtype's `remote_endpoint` moves to the privileged port; then meetings can be allowed again
+      (each request reaches only this account's proxy).
+- [ ] `doctor` checks `ip_unprivileged_port_start` (if it was lowered to ≤ our port, another account
+      could bind it again) and that the system unit is ours.
+- [ ] Needs `amd-npu install` again (root); a multi-account machine needs one port per account.
+- [ ] Gate it (Fable) and live-test with the owner, as before.
 
 ## Voxtype 1.4.1 (2026-12-26)
 - [ ] `whisper.remote_audio_format = "opus"`: does FastFlowLM decode Ogg Opus uploads? If not, doctor should say so.

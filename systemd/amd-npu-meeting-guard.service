@@ -1,7 +1,8 @@
 [Unit]
-Description=AMD NPU meeting guard: stop a Voxtype meeting if port 52625 isn't this account's
+Description=AMD NPU meeting guard: stop any Voxtype meeting that would send to the NPU (meetings aren't supported)
 Documentation=https://github.com/AlanRoman117/omarchy-amd-npu
-# Started by amd-npu-meeting-guard.path at every write of Voxtype's meeting_state. Without this, the
+# Started by amd-npu-meeting-guard.path at every write of Voxtype's meeting_start or meeting_state
+# (the socket's stop hooks run the script themselves). Without this, the
 # default start limit (5 starts in 10 s) fails the service and, with it, the path unit for good:
 # the guard would stop watching after a burst of meeting events (seen in testing).
 StartLimitIntervalSec=0

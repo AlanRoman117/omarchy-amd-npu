@@ -1,7 +1,7 @@
 #!/bin/bash
 # bin/amd-npu's meeting-guard wiring, in a sandbox: temp HOME, XDG_CONFIG_HOME and XDG_RUNTIME_DIR,
 # and stand-ins first in PATH (tests/fakebin: systemctl, notify-send; tests/clibin: curl, flm,
-# voxtype, bwrap, sudo, pacman, hyprctl, omarchy-shell). No real unit, port, server or Voxtype is
+# voxtype, bwrap, sudo, pacman, hyprctl, omarchy-shell, omarchy-notification-send). No real unit, port, server or Voxtype is
 # touched; the only real things read are /proc/net/tcp, ps and the journal (npu_health, last dictation).
 # Run: bash tests/test_cli_meeting.sh
 set -u
@@ -81,29 +81,32 @@ check "one is-active call still fills proxy, portHeld and service" [ "$(jq -r '[
 : >"$FAKE_LOG"; json >/dev/null
 check "status --json calls is-active once" [ "$(grep -c 'is-active' "$FAKE_LOG")" = 1 ]
 
-echo "status text"
-config 'state_file = "disabled"' $'enabled = true\nchunk_duration_secs = 10'
-out=$(status_text)
-check "guard on line" grep -q "Meeting guard on (amd-npu-meeting-guard.path)" <<<"$out"
-check "new meeting wording (covers start, mid-meeting release, residual risks)" grep -q "The meeting guard covers their start.*released mid-meeting, Voxtype is stopped first and left stopped. Not covered: a start slower" <<<"$out"
-check "old wording gone" bash -c '! grep -q "the dictation guard doesn.t run for them" <<<"$1"' _ "$out"
-check "state_file warning" grep -q "state_file is disabled, so it writes no meeting_state" <<<"$out"
-check "chunk warning" grep -q "chunk_duration_secs is 10" <<<"$out"
-config "" $'enabled = true\nchunk_duration_secs = 15'
-check "no chunk warning at 15" bash -c '! grep -q "chunk_duration_secs is" <<<"$1"' _ "$(status_text)"
-config "" $'enabled = true\nchunk_duration_secs = "x[$(touch '"$T"'/pwned)]"'
-out=$(status_text)
-check "a hostile chunk value never reaches arithmetic" [ ! -e "$T/pwned" ]
-check "and gives no chunk warning" bash -c '! grep -q "chunk_duration_secs is" <<<"$1"' _ "$out"
-config "" $'enabled = true\nchunk_duration_secs = 5'
-check "the minimum (5) warns" grep -q "chunk_duration_secs is 5:" <<<"$(status_text)"
-export FAKE_ACTIVE=""
+echo "status text (0.15.2: meetings aren't supported)"
+UNSUP="Voxtype meetings aren't supported with the NPU plugin: any meeting is stopped at its start. Turn them off: set \[meeting\] enabled = false in Voxtype's config (or in its Settings panel, or run 'amd-npu enable')."
 config "" "enabled = true"
 out=$(status_text); rc=$("$CLI" status >/dev/null 2>&1; echo $?)
-check "meetings on and guard not running: red" grep -q "Meeting guard not running (amd-npu-meeting-guard.path inactive): run 'amd-npu enable'" <<<"$out"
+check "meetings on: the red 'not supported' line" bash -c 'grep -q "✗ $2" <<<"$1"' _ "$out" "$UNSUP"
 check "and status fails" [ "$rc" != 0 ]
+check "guard on line, no protection claim" grep -q "Meeting guard on (amd-npu-meeting-guard.path): a Voxtype meeting that would send here is stopped at its start" <<<"$out"
+check "no claim that meetings are covered or protected" bash -c '! grep -iqE "guard covers|covers their start|meetings are protected|is never sent|Not covered: a start slower" <<<"$1"' _ "$out"
+check "the old 0.15.1 warning is gone" bash -c '! grep -q "Voxtype meeting mode is on" <<<"$1"' _ "$out"
+check "no chunk-length advice any more" bash -c '! grep -q "chunk_duration_secs is" <<<"$1"' _ "$out"
+config 'state_file = "disabled"' "enabled = true"
+check "state_file disabled: the guard may miss a start" grep -q "state_file is disabled, so it writes no meeting_state: the meeting guard may miss a meeting start" <<<"$(status_text)"
+config "" $'enabled = true\nchunk_duration_secs = "x[$(touch '"$T"'/pwned)]"'
+status_text >/dev/null
+check "a hostile chunk value never reaches arithmetic" [ ! -e "$T/pwned" ]
 config "" "enabled = false"
-check "meetings off and guard not running: a note" grep -q "Voxtype's meetings are off, so nothing is exposed" <<<"$(status_text)"
+out=$(status_text)
+check "meetings off: no 'not supported' line" bash -c '! grep -q "aren.t supported" <<<"$1"' _ "$out"
+check "meetings off: Voxtype refuses meetings itself" grep -q "Voxtype's meetings are off: Voxtype itself refuses any meeting start" <<<"$out"
+export FAKE_ACTIVE=""
+config "" "enabled = true"
+out=$(status_text)
+check "meetings on and guard not running: red" grep -q "Meeting guard not running (amd-npu-meeting-guard.path inactive), so a meeting would not even be stopped: run 'amd-npu enable'" <<<"$out"
+config "" "enabled = false"
+check "meetings off and guard not running: a note" grep -q "Meeting guard not running (amd-npu-meeting-guard.path); Voxtype's meetings are off ('amd-npu enable' starts it)" <<<"$(status_text)"
+check "enable says meetings aren't supported when they're still on" bash -c 'sed -n "/^enable_voxtype() {/,/^}/p" "$1" | grep -q "warn \"\$MEETINGS_UNSUPPORTED\""' _ "$CLI"
 export FAKE_ACTIVE="amd-npu-meeting-guard.path=active amd-npu-meeting-guard.service=failed"
 check "a failed guard run is red" grep -q "The meeting guard failed on its last run" <<<"$(status_text)"
 export FAKE_ACTIVE="amd-npu-meeting-guard.path=active"
@@ -114,12 +117,12 @@ mkdir -p "$XDG_RUNTIME_DIR/amd-npu-meeting-guard"
 S=$XDG_RUNTIME_DIR/amd-npu-meeting-guard/last
 now=$(date +%s)
 echo "$now stopped other 3f2a-11 $now" >"$S"
-check "stopped: shown with the discard command" grep -q "the meeting guard stopped a Voxtype meeting (another account held port 52625). If you haven't yet, delete the leftover: voxtype meeting recover --discard 3f2a-11 ('voxtype meeting recover' lists what's left; never --finish, and don't press Finish on Voxtype's notice until the port line above is green" <<<"$(status_text)"
+check "stopped: shown with the discard command" grep -q "the meeting guard stopped a Voxtype meeting (meetings aren't supported with the NPU plugin). If you haven't yet, delete the leftover: voxtype meeting recover --discard 3f2a-11 ('voxtype meeting recover' lists what's left; never --finish, and don't press Finish on Voxtype's notice: it would send the kept audio)" <<<"$(status_text)"
 echo "$now failed none - $now" >"$S"
-check "failed: red" grep -q "the meeting guard couldn't stop a Voxtype meeting (nothing held port 52625 for this account)" <<<"$(status_text)"
+check "failed: red" grep -q "the meeting guard couldn't stop a Voxtype meeting (meetings aren't supported with the NPU plugin)" <<<"$(status_text)"
 echo "$now halted other abc-2 $now" >"$S"
 out=$(status_text)
-check "halted, Voxtype still stopped: red, with how to start it" grep -q "the meeting guard stopped Voxtype (another account held port 52625, and a meeting started again after its restart). Voxtype stays stopped, dictation too: once the port line above is green, run systemctl --user start voxtype. If you haven't yet, delete the leftovers" <<<"$out"
+check "halted, Voxtype still stopped: red, with how to start it" grep -q "the meeting guard stopped Voxtype (meetings aren't supported with the NPU plugin, and a meeting started again after its restart). Voxtype stays stopped, dictation too: turn meetings off, then run systemctl --user start voxtype. If you haven't yet, delete the leftovers" <<<"$out"
 check "halted: says not to press Finish" grep -q "don't press Finish" <<<"$out"
 FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=active" check "halted, Voxtype started again: only the warning" bash -c 'out=$("$1" status 2>&1); grep -q "meeting guard stopped a Voxtype meeting" <<<"$out" && ! grep -q "Voxtype stays stopped" <<<"$out"' _ "$CLI"
 echo "$now halted other abc-2 $now" >"$S"
@@ -195,14 +198,157 @@ echo "no XDG_RUNTIME_DIR"
 check "the stamp paths are empty, so remove never touches /tmp" bash -c 'env -u XDG_RUNTIME_DIR bash -c '"'"'source <(sed "/^case \${1:-help} in/,\$d" "$1"); [[ -z $MEETING_STAMP_DIR && -z $MEETING_STAMP ]]'"'"' _ "$1"' _ "$CLI"
 check "remove guards the rm" grep -q '\[\[ -n \$MEETING_STAMP_DIR \]\] && rm -rf "\$MEETING_STAMP_DIR"' "$CLI"
 
+echo "A1: Voxtype's own meeting switch"
+# Runs one bin/amd-npu function with the sandbox's stand-ins; stdin answers the prompts.
+fn() { local f=$1; shift; ( set -o pipefail; bash -c 'source <(sed "/^case \${1:-help} in/,\$d" "$1"); ROOT=$2; shift 2; "$@"' _ "$CLI" "$ROOT" "$f" "$@" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' ); }
+VC=$XDG_CONFIG_HOME/voxtype/config.toml
+mget() { python3 -I -c 'import sys, tomllib; m = tomllib.load(open(sys.argv[1], "rb")).get("meeting", {}); print(m.get(sys.argv[2], "unset"))' "$VC" "$1"; }
+local_config() {  # Voxtype on its CPU model, not yet pointed here; $1 = [meeting] lines
+  cat >"$VC" <<TOML
+[whisper]
+mode = "local"
+model = "base.en"
+
+[meeting]
+$1
+TOML
+}
+reset_state() { rm -rf "$XDG_CONFIG_HOME/amd-npu"; mkdir -p "$XDG_CONFIG_HOME/amd-npu"; }
+
+reset_state; local_config "enabled = true"; : >"$FAKE_LOG"
+out=$(printf 'y\ny\n' | fn enable_voxtype)
+check "enable, meetings on, yes: the change is listed" grep -q "\[meeting\] section: enabled = false, offer_enable = false" <<<"$out"
+check "the prompt names it (read -p only shows it on a terminal)" grep -q 'confirm "Point Voxtype at the NPU$(meetings_on && echo ", turning its meetings off")?"' "$CLI"
+check "meetings off and the offer off" [ "$(mget enabled) $(mget offer_enable)" = "False False" ]
+check "and Voxtype points at the NPU" grep -q 'remote_endpoint = "http://127.0.0.1:52625"' "$VC"
+check "Voxtype restarted after the change" grep -q "systemctl --user restart voxtype.service" "$FAKE_LOG"
+check "originals saved" [ "$(jq -c . "$XDG_CONFIG_HOME/amd-npu/voxtype/original-meeting.json")" = '{"enabled":true,"offer_enable":null}' ]
+
+reset_state; local_config "enabled = true"
+out=$(printf 'n\n' | fn enable_voxtype)
+check "enable, meetings on, no: Voxtype isn't pointed at the NPU" bash -c 'grep -q "mode = \"local\"" "$1" && ! grep -q "52625" "$1"' _ "$VC"
+check "and meetings are left on" [ "$(mget enabled)" = True ]
+
+reset_state; config "" "enabled = true"; : >"$FAKE_LOG"
+out=$(printf 'y\n' | fn enable_voxtype)
+check "enable, already on the NPU (upgrade), yes: meetings off" [ "$(mget enabled) $(mget offer_enable)" = "False False" ]
+check "and Voxtype restarted" grep -q "systemctl --user restart voxtype.service" "$FAKE_LOG"
+reset_state; config "" "enabled = true"
+out=$(printf 'n\n' | fn enable_voxtype)
+check "enable, already on the NPU, no: Voxtype goes to its CPU model (gate M1)" bash -c 'grep -q "Voxtype stays on its CPU model while its meetings are on" <<<"$1" && grep -q "^mode = \"local\"" "$2"' _ "$out" "$VC"
+check "meetings left on, as answered" [ "$(mget enabled)" = True ]
+out=$(status_text)
+check "status says why it's on the CPU model" grep -q "It stays on its CPU model while Voxtype's meetings are on" <<<"$out"
+
+reset_state; config "" "enabled = false"
+out=$(printf 'y\n' | fn enable_voxtype)
+check "enable, meetings off but offered: yes turns the offer off" [ "$(mget offer_enable)" = False ]
+out=$(printf '' | fn enable_voxtype)
+check "and no question once both are off" bash -c '! grep -q "meetings" <<<"$1"' _ "$out"
+
+echo "A1: the automatic ways back to the NPU"
+reset_state; local_config "enabled = true"; mkdir -p "$XDG_CONFIG_HOME/amd-npu/voxtype"; touch "$XDG_CONFIG_HOME/amd-npu/voxtype/exclusive"; : >"$FAKE_LOG"
+out=$(fn voxtype_exclusive_off)
+check "unload/resume (exclusive off) with meetings on: turned off and said so" bash -c 'grep -q "Voxtype meetings were on: turned off" <<<"$1" && [ "$2" = False ]' _ "$out" "$(mget enabled)"
+check "then pointed at the NPU and restarted" bash -c 'grep -q 52625 "$1" && grep -q "restart voxtype.service" "$2"' _ "$VC" "$FAKE_LOG"
+reset_state; local_config "enabled = true"
+out=$(fn voxtype_use remote)
+check "voxtype_use remote never leaves meetings on" [ "$(mget enabled)" = False ]
+reset_state; local_config "enabled = true"
+out=$(fn voxtype_use local)
+check "voxtype_use local leaves meetings alone" [ "$(mget enabled)" = True ]
+
+echo "M2: the editor never writes a config it can't verify"
+shape_config() {  # $1 = how [meeting] is written (top-level keys first, as TOML requires); CPU model
+  case $1 in
+    meeting.*|"meeting = "*) printf '%s\n\n[whisper]\nmode = "local"\nmodel = "base.en"\n' "$1" >"$VC" ;;
+    *) printf '[whisper]\nmode = "local"\nmodel = "base.en"\n\n%s\n' "$1" >"$VC" ;;
+  esac
+}
+for shape in 'meeting.enabled = true' 'meeting = { enabled = true }' $'["meeting"]\nenabled = true'; do
+  reset_state; shape_config "$shape"; before=$(sha256sum <"$VC")
+  out=$(fn voxtype_meetings_off; echo "rc=$?")
+  check "dotted/inline/quoted [meeting] ($(head -c 22 <<<"$shape" | tr '\n' ' ')): nothing written, rc 2" bash -c '[ "$(sha256sum <"$1")" = "$2" ] && grep -q "rc=2" <<<"$3" && grep -q "can.t be edited safely" <<<"$3"' _ "$VC" "$before" "$out"
+  check "  and still valid TOML" python3 -I -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' "$VC"
+  out=$(fn voxtype_use remote; echo "rc=$?")
+  check "  voxtype_use remote refuses and stays local" bash -c 'grep -q "rc=1" <<<"$1" && grep -q "stays on its CPU model" <<<"$1" && grep -q "^mode = \"local\"" "$2" && ! grep -q 52625 "$2"' _ "$out" "$VC"
+done
+for shape in "" "[meeting]" $'[meeting]\nenabled = true' $'[meeting.detect]\nauto = true' $'[meeting]\nenabled = true\n\n[meeting.detect]\nauto = true'; do
+  reset_state; shape_config "$shape"
+  out=$(fn voxtype_meetings_off; echo "rc=$?")
+  check "standard shape ($(tr '\n' ' ' <<<"${shape:-none}")): turned off" bash -c 'grep -q "rc=0" <<<"$1" && python3 -I -c "import sys, tomllib; m = tomllib.load(open(sys.argv[1], \"rb\"))[\"meeting\"]; assert m[\"enabled\"] is False and m[\"offer_enable\"] is False" "$2"' _ "$out" "$VC"
+done
+reset_state; shape_config 'meeting = { enabled = true }'
+out=$(printf 'y\ny\n' | fn enable_voxtype)
+check "enable, inline [meeting], yes: not pointed at the NPU, says why" bash -c 'grep -q "couldn.t be edited safely to turn its meetings off" <<<"$1" && ! grep -q 52625 "$2"' _ "$out" "$VC"
+reset_state; printf 'meeting = { enabled = true }\n\n[whisper]\nmode = "remote"\nremote_endpoint = "http://127.0.0.1:52625"\n' >"$VC"
+out=$(printf 'y\n' | fn enable_voxtype)
+check "enable, on the NPU with an inline [meeting], yes: goes to its CPU model" bash -c 'grep -q "couldn.t be edited safely" <<<"$1" && grep -q "^mode = \"local\"" "$2"' _ "$out" "$VC"
+check "other edits are verified too (a whisper edit on a sane file still works)" bash -c 'grep -q "^mode = \"local\"" "$1"' _ "$VC"
+reset_state; local_config "enabled = true"; : >"$FAKE_LOG"
+fn voxtype_use remote >/dev/null
+check "L1: the automatic switch-off is also a desktop notification" grep -q "omarchy-notification-send Voxtype meetings turned off" "$FAKE_LOG"
+
+echo "A1: disable puts the originals back"
+reset_state; local_config $'enabled = true\noffer_enable = true'; printf 'y\ny\n' | fn enable_voxtype >/dev/null
+check "(set up: both off)" [ "$(mget enabled) $(mget offer_enable)" = "False False" ]
+: >"$FAKE_LOG"
+out=$(fn voxtype_meetings_restore)
+check "still ours: both put back" [ "$(mget enabled) $(mget offer_enable)" = "True True" ]
+check "saved file removed" [ ! -e "$XDG_CONFIG_HOME/amd-npu/voxtype/original-meeting.json" ]
+reset_state; local_config "enabled = true"; printf 'y\ny\n' | fn enable_voxtype >/dev/null
+check "(set up: offer_enable was unset)" [ "$(mget offer_enable)" = False ]
+out=$(fn voxtype_meetings_restore)
+check "an unset original is removed again" [ "$(mget offer_enable)" = unset ]
+reset_state; local_config "enabled = true"; printf 'y\ny\n' | fn enable_voxtype >/dev/null
+sed -i 's/^enabled = false/enabled = true/' "$VC"   # the user turned meetings back on by hand
+out=$(fn voxtype_meetings_restore)
+check "changed by the user: left alone and said so" bash -c 'grep -q "\[meeting\] enabled=true: left as you set it" <<<"$1" && [ "$2" = True ]' _ "$out" "$(mget enabled)"
+check "disable restores meetings (and restarts Voxtype once, below)" bash -c 'sed -n "/^cmd_disable() {/,/^}/p" "$1" | grep -q "voxtype_meetings_restore"' _ "$CLI"
+
+echo "Blockers A and B: one Voxtype restart per command"
+restarts() { grep -c "systemctl --user restart voxtype.service" "$FAKE_LOG"; }
+check "only one place restarts Voxtype (voxtype_restart_flush)" [ "$(grep -c 'systemctl --user restart voxtype.service' "$CLI")" = 1 ]
+reset_state; local_config "enabled = true"; : >"$FAKE_LOG"
+printf 'y\ny\n' | fn enable_voxtype >/dev/null
+check "enable_voxtype, fresh, meetings on: engine, meetings, [whisper] and guard edits, one restart" [ "$(restarts)" = 1 ]
+check "  start limit cleared first" bash -c 'r=$(grep -n "reset-failed voxtype.service" "$1" | head -1 | cut -d: -f1); x=$(grep -n "restart voxtype.service" "$1" | head -1 | cut -d: -f1); [ -n "$r" ] && [ "$r" -lt "$x" ]' _ "$FAKE_LOG"
+reset_state; config "" "enabled = true"; : >"$FAKE_LOG"
+printf 'y\n' | fn enable_voxtype >/dev/null
+check "enable_voxtype, on the NPU, meetings on: one restart" [ "$(restarts)" = 1 ]
+reset_state; config "" "enabled = true"; : >"$FAKE_LOG"
+printf 'n\n' | fn enable_voxtype >/dev/null
+check "enable_voxtype, on the NPU, no: one restart (to its CPU model)" [ "$(restarts)" = 1 ]
+reset_state; config "" "enabled = false"; mget offer_enable >/dev/null
+VOX_SECTION=meeting fn voxtype_cfg set offer_enable:=false >/dev/null; : >"$FAKE_LOG"
+fn enable_voxtype </dev/null >/dev/null
+check "enable_voxtype with nothing to change: no restart" [ "$(restarts)" = 0 ]
+reset_state; config "" "enabled = false"; : >"$FAKE_LOG"
+fn voxtype_exclusive_on >/dev/null
+check "release / load --exclusive (to the CPU model): one restart" [ "$(restarts)" = 1 ]
+: >"$FAKE_LOG"; fn voxtype_exclusive_off >/dev/null
+check "resume / unload (back to the NPU): one restart" [ "$(restarts)" = 1 ]
+for c in cmd_release cmd_resume cmd_load cmd_unload cmd_disable; do
+  check "$c flushes the restart before refreshing the card" bash -c 'sed -n "/^$2() {/,/^}/p" "$1" | grep -q "voxtype_restart_flush"' _ "$CLI" "$c"
+done
+install_all; config "" "enabled = false"; printf 'y\n' | fn enable_voxtype >/dev/null; : >"$FAKE_LOG"
+"$CLI" disable </dev/null >"$T/disable2.out" 2>&1
+check "disable: one Voxtype restart for the guard, [whisper] and meetings edits" [ "$(restarts)" = 1 ]
+check "disable: the socket goes before Voxtype is restarted (its stop hook sees the old daemon)" bash -c 's=$(grep -n "disable --now amd-npu-proxy.socket" "$1" | cut -d: -f1); r=$(grep -n "restart voxtype.service" "$1" | cut -d: -f1); [ -n "$s" ] && [ -n "$r" ] && [ "$s" -lt "$r" ]' _ "$FAKE_LOG"
+check "disable: the meeting guard goes only after the restart (gate D1)" bash -c 'r=$(grep -n "restart voxtype.service" "$1" | cut -d: -f1); m=$(grep -n "disable --now amd-npu-meeting-guard.path" "$1" | cut -d: -f1); [ -n "$m" ] && [ -n "$r" ] && [ "$r" -lt "$m" ]' _ "$FAKE_LOG"
+reset_state; config "" "enabled = false"; : >"$FAKE_LOG"
+out=$(FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=failed" fn voxtype_use local)
+check "a restart that doesn't come up (start limit) is red, with the fix" grep -q "Voxtype didn't restart (voxtype.service failed): run systemctl --user reset-failed voxtype.service && systemctl --user start voxtype" <<<"$out"
+reset_state; config "" "enabled = false"
+
 echo "meeting_guard_on (enable)"
 : >"$FAKE_LOG"
 out=$(bash -c 'source <(sed "/^case \${1:-help} in/,\$d" "$1"); ROOT=$2; meeting_guard_on' _ "$CLI" "$ROOT" 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
 calls=$(cat "$FAKE_LOG")
 check "enables, restarts the path unit, runs the guard once" bash -c 'grep -qx "systemctl --user enable amd-npu-meeting-guard.path" <<<"$1" && grep -qx "systemctl --user restart amd-npu-meeting-guard.path" <<<"$1" && grep -qx "systemctl --user start amd-npu-meeting-guard.service" <<<"$1"' _ "$calls"
 check "in that order" bash -c '[ "$(grep -n "" <<<"$1" | grep -E "enable|restart|start amd" | cut -d: -f1 | tr "\n" " ")" = "1 2 3 " ]' _ "$calls"
-check "says plainly what it does" grep -q "Meeting guard on: a Voxtype meeting is killed at its start if port 52625 isn't this account's" <<<"$out"
-check "and explains it first" grep -q "it kills Voxtype at once, so the meeting" <<<"$out"
+check "says plainly what it does" grep -q "Meeting guard on: a Voxtype meeting that would send here is stopped at its start" <<<"$out"
+check "and explains it first: meetings aren't supported" grep -q "Voxtype meetings aren't supported with the NPU plugin (amd-npu can't verify who receives meeting" <<<"$out"
 check "enable never restarts the socket" bash -c '! grep -nE "restart.*PROXY_SOCKET|restart \"\\\$PROXY_SOCKET" "$1"' _ "$CLI"
 
 echo "disable"
@@ -211,7 +357,7 @@ install_all; config "" "enabled = true"
 "$CLI" disable </dev/null >"$T/disable.out" 2>&1
 calls=$(cat "$FAKE_LOG")
 check "disable stops and disables both guard units" grep -qx "systemctl --user disable --now amd-npu-meeting-guard.path amd-npu-meeting-guard.service" <<<"$calls"
-check "before the socket goes" bash -c '[ "$(grep -n "meeting-guard.path" <<<"$1" | head -1 | cut -d: -f1)" -lt "$(grep -n "amd-npu-proxy.socket" <<<"$1" | head -1 | cut -d: -f1)" ]' _ "$calls"
+check "after the socket goes (0.15.2: the guard stays until Voxtype is restarted)" bash -c '[ "$(grep -n "meeting-guard.path" <<<"$1" | head -1 | cut -d: -f1)" -gt "$(grep -n "amd-npu-proxy.socket" <<<"$1" | head -1 | cut -d: -f1)" ]' _ "$calls"
 
 echo "remove"
 install_all; config "" "enabled = true"
