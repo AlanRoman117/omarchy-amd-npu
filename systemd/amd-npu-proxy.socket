@@ -8,14 +8,14 @@ Documentation=https://github.com/AlanRoman117/omarchy-amd-npu
 [Socket]
 ListenStream=127.0.0.1:52625
 Service=amd-npu-proxy.service
-# Whenever this socket stops in an orderly way (stop, disable, remove, a failure such as the proxy's
-# start limit, the user manager shutting down), ExecStopPre= runs while 52625 is still bound, and the
-# meeting guard kills Voxtype (SIGKILL: a graceful stop would send its buffered audio) if it is in a
-# meeting or a dictation that sends here, so that recording sends nothing once another account could
-# take the port. ExecStopPost= checks again once the port is free: a recording that starts after
-# ExecStopPre read the state is only caught then, tens of ms after the release. Not covered: the user
-# manager killed outright (no hook runs; its services die with it) and a missing or failing guard
-# script ("-": that never blocks the stop).
+# Best-effort extra defence for dictation, nothing more: when this socket stops in an orderly way
+# (stop, disable, remove, a failure, the user manager shutting down), ExecStopPre= (port still bound)
+# and ExecStopPost= (port free) run the meeting guard, which kills Voxtype (SIGKILL: a graceful stop
+# would send its buffered audio) if it is mid-dictation, or in the short instant a meeting is being
+# stopped anyway. It narrows the mid-dictation window; it doesn't close it. Not covered: a recording
+# that starts after ExecStopPre read the state (caught tens of ms after the release, if at all), the
+# user manager killed outright (no hook runs), a missing or failing guard script ("-": never blocks
+# the stop). Meetings don't rely on this: the meeting guard stops every meeting at its start.
 ExecStopPre=-/usr/bin/python3 -I %h/.local/share/amd-npu/meeting-guard.py --socket-stop
 ExecStopPost=-/usr/bin/python3 -I %h/.local/share/amd-npu/meeting-guard.py --socket-stopped
 
