@@ -852,6 +852,145 @@ class ThemeFiles(unittest.TestCase):
             self.assertLess(time.monotonic() - start, 5)
 
 
+class Recipient(unittest.TestCase):
+    """HANCORE (0.15.1): every request checks the server end of its own connection before sending.
+    A real listener of ours on a test port passes; another account's is simulated by injecting
+    /proc/net/tcp content (no second UID without root)."""
+
+    def setUp(self):
+        self.srv = socket.socket()
+        self.srv.bind(("127.0.0.1", 0))
+        port = self.srv.getsockname()[1]
+        if not 47000 <= port <= 49000:  # keep to the agreed test range
+            self.srv.close()
+            self.srv = socket.socket()
+            for port in range(47000 + os.getpid() % 1000, 49000):
+                try:
+                    self.srv.bind(("127.0.0.1", port))
+                    break
+                except OSError:
+                    continue
+        self.port = self.srv.getsockname()[1]
+        self.assertNotIn(self.port, (52625, 6669))
+        self.srv.listen(4)
+        self.received = []
+        self.stop = False
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+        self.real_tcp = chat.PROC_NET_TCP
+        self.tmp = tempfile.mkdtemp(prefix="chat-recipient-")
+
+    def serve(self):
+        self.srv.settimeout(0.2)
+        while not self.stop:
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                continue
+            conn.settimeout(0.5)
+            data = b""
+            try:
+                while True:
+                    b = conn.recv(65536)
+                    if not b:
+                        break
+                    data += b
+            except OSError:
+                pass
+            self.received.append(data)
+            conn.close()
+
+    def tearDown(self):
+        chat.PROC_NET_TCP = self.real_tcp
+        self.stop = True
+        self.thread.join(2)
+        self.srv.close()
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def fake_table(self, sock, uid, copies=1, state="01"):
+        """A /proc/net/tcp holding the server end of `sock`'s connection, owned by `uid`."""
+        ours, theirs = sock.getsockname(), sock.getpeername()
+        line = (f"   0: {chat.proc_net_addr(*theirs)} {chat.proc_net_addr(*ours)} {state} 00000000:00000000 "
+                f"00:00000000 00000000 {uid:5d}        0 123 1 0000000000000000 20 4 0 10 -1\n")
+        path = os.path.join(self.tmp, "tcp")
+        with open(path, "w") as f:
+            f.write("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n")
+            f.write(line * copies)
+        chat.PROC_NET_TCP = path
+
+    def connect(self):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=2)
+        self.addCleanup(s.close)
+        return s
+
+    def test_our_own_listener_passes(self):
+        self.assertTrue(chat.connection_owned(self.connect()))
+
+    def test_another_accounts_listener_fails(self):
+        s = self.connect()
+        self.fake_table(s, os.getuid() + 1)
+        self.assertFalse(chat.connection_owned(s))
+
+    def test_no_match_two_matches_or_wrong_state_fail(self):
+        s = self.connect()
+        for kw in ({"copies": 0}, {"copies": 2}, {"state": "0A"}, {"state": "06"}):
+            with self.subTest(**kw):
+                self.fake_table(s, os.getuid(), **kw)
+                self.assertFalse(chat.connection_owned(s, attempts=2))
+
+    def test_unreadable_table_fails(self):
+        chat.PROC_NET_TCP = os.path.join(self.tmp, "missing")
+        self.assertFalse(chat.connection_owned(self.connect(), attempts=2))
+
+    def test_not_ipv4_fails(self):
+        s6 = socket.socket(socket.AF_INET6)
+        self.addCleanup(s6.close)
+        self.assertFalse(chat.connection_owned(s6))
+
+    def test_stream_sends_nothing_to_a_foreign_listener(self):
+        real_create = socket.create_connection
+
+        def create_then_fake(addr, timeout=None):
+            s = real_create(addr, timeout=timeout)
+            self.fake_table(s, os.getuid() + 1)
+            return s
+        chat.socket.create_connection = create_then_fake
+        try:
+            with self.assertRaises(ConnectionRefusedError) as cm:
+                chat.Stream(f"http://127.0.0.1:{self.port}", {"model": "m", "messages": [{"role": "user", "content": "secret history"}]})
+        finally:
+            chat.socket.create_connection = real_create
+        self.assertIn(f"port {self.port} isn't held by your account; stopped before sending", str(cm.exception))
+        deadline = time.monotonic() + 2
+        while not self.received and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.received, [b""])  # the listener got the connection but not one byte
+
+    def test_stream_sends_to_our_listener(self):
+        st = chat.Stream(f"http://127.0.0.1:{self.port}", {"model": "m", "messages": []})
+        st.close()
+        deadline = time.monotonic() + 2
+        while not self.received and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(self.received and self.received[0].startswith(b"POST /v1/chat/completions"))
+
+    def test_same_rule_as_the_proxy(self):
+        spec = importlib.util.spec_from_file_location("proxy", os.path.join(os.path.dirname(HERE), "lib", "proxy.py"))
+        proxy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(proxy)
+        rng = random.Random(7)
+        client, server = ("127.0.0.1", 47123), ("127.0.0.1", 52625)
+        for _ in range(200):
+            lines = []
+            for _ in range(rng.randrange(0, 4)):
+                local = rng.choice([server, ("127.0.0.1", 47124), ("127.0.0.2", 52625)])
+                remote = rng.choice([client, ("127.0.0.1", 47999)])
+                lines.append(f" 0: {proxy.proc_net_addr(*local)} {proxy.proc_net_addr(*remote)} "
+                             f"{rng.choice(['01', '0A', '06'])} 0:0 0:0 0 {rng.choice([1000, 1001, 0])} 0 1\n")
+            self.assertEqual(chat.match_peer_uid(lines, server, client), proxy.match_peer_uid(lines, server, client))
+
+
 if __name__ == "__main__":
     if "--print" in sys.argv:  # show what the wrapper does, to check goldens by eye
         for cols in (20, 40, 80):
