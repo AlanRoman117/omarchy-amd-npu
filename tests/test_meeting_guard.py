@@ -74,7 +74,9 @@ class Env:
         self.env_patch = {"XDG_RUNTIME_DIR": self.runtime, "XDG_CONFIG_HOME": self.cfg_home,
                           "PATH": FAKEBIN + ":" + os.environ.get("PATH", "/usr/bin"), "FAKE_LOG": self.log,
                           "FAKE_SYSTEMCTL_RC": None, "FAKE_SHOW": None, "VOXTYPE_REMOTE_ENDPOINT": None,
-                          "RUNTIME_DIRECTORY": None, "FAKE_MAINPID": None, "FAKE_STOP_RC": None}
+                          "RUNTIME_DIRECTORY": None, "FAKE_MAINPID": None, "FAKE_STOP_RC": None,
+                          "FAKE_CHECK_PATH": None, "FAKE_KILL_SLEEP": None, "FAKE_KILL_RECREATE": None,
+                          "FAKE_RESTART_USEC": None, "FAKE_SHOW_RC": None}
         self.old_env = {k: os.environ.get(k) for k in self.env_patch}
         for k, v in self.env_patch.items():
             if v is None:
@@ -474,9 +476,10 @@ class Actions(Env, unittest.TestCase):
         self.assertNotIn("systemctl --user stop", calls)  # a first kill never stops the service
         with open(self.stamp) as f:
             parts = f.read().split()
-        self.assertEqual(len(parts), 5)
+        self.assertEqual(len(parts), 6)
         self.assertTrue(parts[0].isdigit() and parts[4].isdigit())
         self.assertEqual(parts[1:4], ["stopped", "none", "3f2a-11"])
+        self.assertEqual(parts[5], "meeting")
 
     def test_other_account_wording(self):
         self.set_owner("other")
@@ -617,7 +620,9 @@ class Actions(Env, unittest.TestCase):
         self.assertIn("left by a stopped daemon", self.err.getvalue())
 
     def test_stale_finalizing_with_systemd_unit_active(self):
-        # No daemon found in /proc, but systemctl kill succeeded: voxtype.service was running.
+        # No daemon found in /proc, but systemd still has a main process: the cgroup kill counts.
+        with open("/proc/sys/kernel/pid_max") as f:
+            os.environ["FAKE_MAINPID"] = str(int(f.read()) + 1)  # never a live process
         self.write_state(b"finalizing\nabc")
         self.run_main()
         self.assertIn("Meeting recording stopped", self.calls())
@@ -772,6 +777,350 @@ class Repeat(Env, unittest.TestCase):
         self.assertNotIn("systemctl --user stop", self.calls())
 
 
+class Voxtype14(Env, unittest.TestCase):
+    """0.15.1: Voxtype 1.4's meeting spool and faster restarts."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_config(OURS)
+        self.spool = os.path.join(self.vdir, "meeting-spool")
+
+    def make_spool(self):
+        os.makedirs(self.spool)
+        for name in ("mic.f32", "loopback.f32", "meeting"):
+            with open(os.path.join(self.spool, name), "wb") as f:
+                f.write(b"\0" * 64)
+
+    def test_kill_removes_the_spool(self):
+        stub = self.start_stub()
+        self.make_spool()
+        self.write_state(b"recording\nabc")
+        self.run_main()
+        stub.wait(timeout=2)
+        self.assertFalse(os.path.exists(self.spool))
+        self.assertIn("meeting spool (audio a restarted Voxtype 1.4 would send first): removed", self.err.getvalue())
+
+    def test_no_kill_keeps_the_spool(self):
+        self.set_owner("own")
+        stub = self.start_stub()
+        self.make_spool()
+        self.write_state(b"recording\nabc")
+        self.run_main()
+        self.assertIsNone(stub.poll())
+        self.assertTrue(os.path.isfile(os.path.join(self.spool, "mic.f32")))
+
+    def test_a_failed_kill_keeps_the_spool(self):
+        stub = self.start_stub(allow=False)
+        self.guard.find_daemon = lambda: ([stub.pid], None)
+        self.make_spool()
+        self.write_state(b"recording\nabc")
+        self.run_main()
+        self.assertTrue(os.path.isdir(self.spool))  # the daemon still writes it: not ours to touch
+
+    def test_a_symlinked_spool_is_left_alone(self):
+        target = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(target)
+        open(os.path.join(target, "keep"), "w").close()
+        os.symlink(target, self.spool)
+        self.assertEqual(self.guard.discard_spool(), "skipped (not a folder of this account)")
+        self.assertTrue(os.path.exists(os.path.join(target, "keep")))
+
+    def test_no_spool(self):
+        self.assertEqual(self.guard.discard_spool(), "none")
+
+    def test_parse_timespan(self):
+        for text, want in (("5s", 5.0), ("1s", 1.0), ("100ms", 0.1), ("1min 30s", 90.0), ("500us", 0.0005),
+                           ("0", 0.0), ("infinity", None), ("", None), ("5 parsecs", None), ("x[$(id)]", None)):
+            with self.subTest(text):
+                self.assertEqual(self.guard.parse_timespan(text), want)
+
+    def halt_twice(self):
+        for _ in range(2):
+            stub = self.start_stub()
+            self.write_state(b"recording\nabc")
+            self.run_main()
+            stub.wait(timeout=2)
+        with open(self.stamp) as f:
+            return f.read().split()[1]
+
+    def test_restart_after_zero_seconds_is_never_stopped(self):
+        os.environ["FAKE_RESTART_USEC"] = "0"
+        self.assertEqual(self.halt_twice(), "late")
+        self.assertNotIn("systemctl --user stop", self.calls())
+
+    def test_restart_after_one_second_still_halts_in_time(self):
+        os.environ["FAKE_RESTART_USEC"] = "1s"  # Voxtype 1.4's packaged unit: deadline 0.5 s
+        self.assertEqual(self.halt_twice(), "halted")
+
+    def test_unknown_restart_delay_uses_half_a_second(self):
+        os.environ["FAKE_RESTART_USEC"] = "infinity"
+        self.assertEqual(self.halt_twice(), "halted")
+
+
+class SpoolOrder(Env, unittest.TestCase):
+    """Gate N1: the spool goes as soon as the daemon is dead, before the (possibly slow) cgroup kill,
+    and again after it."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_config(OURS)
+        self.spool = os.path.join(self.vdir, "meeting-spool")
+        os.makedirs(self.spool)
+        open(os.path.join(self.spool, "mic.f32"), "wb").close()
+        os.environ["FAKE_CHECK_PATH"] = self.spool
+
+    def test_spool_gone_before_a_slow_systemctl_kill(self):
+        os.environ["FAKE_KILL_SLEEP"] = "1.5"  # longer than Voxtype 1.4's RestartSec=1
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        t0 = time.monotonic()
+        self.run_main()
+        stub.wait(timeout=3)
+        self.assertGreater(time.monotonic() - t0, 1.4)  # the fake really was slow
+        self.assertIn("systemctl kill sees spool: gone", self.calls())
+        self.assertFalse(os.path.exists(self.spool))
+
+    def test_spool_written_during_the_cgroup_kill_is_removed_again(self):
+        os.environ["FAKE_KILL_RECREATE"] = "1"  # another cgroup process writes it meanwhile
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        self.run_main()
+        stub.wait(timeout=3)
+        self.assertIn("systemctl kill sees spool: gone", self.calls())
+        self.assertFalse(os.path.exists(self.spool))
+        self.assertIn("removed, removed", self.err.getvalue())
+
+    def test_no_daemon_found_still_removes_the_spool(self):
+        os.environ["FAKE_SYSTEMCTL_RC"] = "1"
+        self.write_state(b"recording\nabc")  # port "none" (setUp): not ours
+        self.run_main()
+        self.assertFalse(os.path.exists(self.spool))
+        self.assertNotIn("notify-send", self.calls())
+
+    def test_a_failed_kill_never_touches_the_spool(self):
+        stub = self.start_stub(allow=False)
+        self.guard.find_daemon = lambda: ([stub.pid], None)
+        self.write_state(b"recording\nabc")
+        self.run_main()
+        self.assertTrue(os.path.isdir(self.spool))
+        self.assertIn("systemctl kill sees spool: present", self.calls())
+
+
+class SocketStopOrder(Env, unittest.TestCase):
+    """Live 2026-12-26: ExecStopPre killed the meeting, then ExecStopPost found no daemon, but
+    `systemctl kill` exits 0 for a unit waiting to restart, so it counted a second kill and halted
+    with the wrong reason. Both orders, through main()."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_config(OURS)
+        self.set_owner("own")
+        with open(os.path.join(self.vdir, "state"), "w") as f:
+            f.write("idle")
+
+    def run_mode(self, mode):
+        with contextlib.redirect_stderr(self.err):
+            return self.guard.main([mode])
+
+    def fields(self):
+        with open(self.stamp) as f:
+            return f.read().split()
+
+    def test_pre_kills_then_post_finds_nothing(self):
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        self.run_mode("--socket-stop")
+        stub.wait(timeout=2)
+        first = self.fields()
+        self.assertEqual(first[1], "halted")  # mid-meeting release: left stopped, once
+        # the post-check: the state file still says recording, no daemon, unit waiting (MainPID 0)
+        self.run_mode("--socket-stopped")
+        self.assertEqual(self.fields(), first)  # nothing new stamped
+        log = self.err.getvalue()
+        self.assertNotIn("second kill", log)
+        self.assertIn("daemon pids none found: none", log)
+        self.assertIn("port 52625 was released (amd-npu-proxy.socket stopping)", log)
+        self.assertEqual(self.calls().count("notify-send"), 1)
+        self.assertEqual(self.calls().count("systemctl --user stop"), 1)
+
+    def test_post_alone_finds_a_daemon_started_during_the_stop(self):
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        self.run_mode("--socket-stopped")
+        self.assertEqual(stub.wait(timeout=2), -9)
+        self.assertEqual(self.fields()[1:3], ["halted", "closing"])
+        self.assertIn("port 52625 was released (amd-npu-proxy.socket stopping)", self.err.getvalue())
+
+    def test_unit_with_no_process_is_never_a_kill(self):
+        os.environ["FAKE_MAINPID"] = "0"  # what systemd says while the unit waits to restart
+        self.write_state(b"recording\nabc")
+        self.run_mode("--socket-stop")
+        self.assertFalse(os.path.exists(self.stamp))
+        self.assertNotIn("notify-send", self.calls())
+
+    def test_dictation_kill_then_meeting_kill_is_not_a_repeat(self):
+        stub = self.start_stub()
+        with open(os.path.join(self.vdir, "state"), "w") as f:
+            f.write("recording")
+        self.run_mode("--socket-stop")
+        stub.wait(timeout=2)
+        self.assertEqual(self.fields()[5], "dictation")
+        self.set_owner("none")
+        with open(os.path.join(self.vdir, "state"), "w") as f:
+            f.write("idle")
+        stub = self.start_stub()
+        self.write_state(b"recording\nxyz")
+        with contextlib.redirect_stderr(self.err):
+            self.guard.main([])
+        stub.wait(timeout=2)
+        self.assertEqual(self.fields()[1], "stopped")
+        self.assertNotIn("second kill", self.err.getvalue())
+
+
+class SocketStop(Env, unittest.TestCase):
+    """HANCORE (0.15.1): amd-npu-proxy.socket's ExecStopPre=/ExecStopPost= stop Voxtype mid-meeting
+    or mid-dictation, before the port can change hands. The port is still ours then: no port test."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_config(OURS)
+        self.set_owner("own")
+        self.dictation = os.path.join(self.vdir, "state")
+
+    def run_mode(self, mode="--socket-stop"):
+        with contextlib.redirect_stderr(self.err):
+            return self.guard.main([mode])
+
+    def write_dictation(self, word):
+        with open(self.dictation, "w") as f:
+            f.write(word)
+
+    def test_meeting_recording_is_killed_while_the_port_is_ours(self):
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        self.write_dictation("idle")
+        self.run_mode()
+        self.assertEqual(stub.wait(timeout=2), -9)
+        calls = self.calls()
+        # A meeting cut off by the release: Voxtype is left stopped so 1.4 can't carry it on
+        self.assertIn("systemctl --user stop amd-npu-meeting-guard-test-nonexistent.service", calls)
+        self.assertIn("Port 52625 was released mid-meeting; Voxtype was stopped first (nothing more was sent) and "
+                      "left stopped so it can't carry the meeting on", calls)
+        self.assertIn("Don't press Finish", calls)
+        self.assertNotIn("second kill", self.err.getvalue())
+        with open(self.stamp) as f:
+            self.assertEqual(f.read().split()[1:3] + [None], ["halted", "closing", None])
+
+    def test_dictation_busy_is_killed(self):
+        for word in ("recording", "transcribing", "streaming", "something-new"):
+            with self.subTest(word):
+                stub = self.start_stub()
+                self.write_dictation(word)
+                self.run_mode()
+                self.assertEqual(stub.wait(timeout=2), -9)
+        calls = self.calls()
+        self.assertEqual(calls.count("Dictation stopped"), 1)  # one notice a minute
+        self.assertEqual(calls.count("systemctl --user kill"), 4)  # but killed every time, never halted
+        self.assertNotIn("systemctl --user stop", calls)
+        self.assertNotIn("recover --discard", calls)
+        self.assertIn("dictation state 'something-new'", self.err.getvalue())
+        with open(self.stamp) as f:
+            self.assertEqual(f.read().split()[5], "dictation")
+
+    def test_idle_is_left_alone(self):
+        stub = self.start_stub()
+        self.write_dictation("idle")
+        for mode in ("--socket-stop", "--socket-stopped"):
+            self.run_mode(mode)
+        time.sleep(0.1)
+        self.assertIsNone(stub.poll())
+        self.assertEqual(self.calls(), "")
+
+    def test_meeting_idle_state_file_and_dictation_idle(self):
+        stub = self.start_stub()
+        self.write_state(b"idle")
+        self.write_dictation("idle\n")
+        self.run_mode()
+        time.sleep(0.1)
+        self.assertIsNone(stub.poll())
+
+    def test_unknown_dictation_state_counts_as_busy(self):
+        for setup in ("missing", "disabled", "garbage"):
+            with self.subTest(setup):
+                stub = self.start_stub()
+                if os.path.exists(self.dictation):
+                    os.unlink(self.dictation)
+                if setup == "disabled":
+                    self.write_config(OURS, extra='state_file = "disabled"\n')
+                else:
+                    self.write_config(OURS)
+                if setup == "garbage":
+                    with open(self.dictation, "wb") as f:
+                        f.write(b"\xff\xfe")
+                self.run_mode()
+                self.assertEqual(stub.wait(timeout=2), -9)
+
+    def test_custom_state_file_path(self):
+        path = os.path.join(self.tmp, "my-state")
+        self.write_config(OURS, extra=f'state_file = "{path}"\n')
+        with open(path, "w") as f:
+            f.write("recording")
+        stub = self.start_stub()
+        self.run_mode()
+        self.assertEqual(stub.wait(timeout=2), -9)
+
+    def test_not_sending_here_is_left_alone(self):
+        self.write_config('mode = "local"')
+        time.sleep(0.02)
+        stub = self.start_stub()
+        self.write_dictation("recording")
+        self.guard.daemon_env = lambda pid: (None, True)
+        self.run_mode()
+        time.sleep(0.1)
+        self.assertIsNone(stub.poll())
+
+    def test_no_daemon_only_removes_the_spool(self):
+        os.environ["FAKE_SYSTEMCTL_RC"] = "1"  # voxtype.service isn't running either
+        os.makedirs(os.path.join(self.vdir, "meeting-spool"))
+        self.write_dictation("recording")
+        self.write_state(b"recording\nabc")
+        self.run_mode()
+        self.assertNotIn("notify-send", self.calls())
+        self.assertFalse(os.path.exists(os.path.join(self.vdir, "meeting-spool")))
+
+    def test_no_daemon_and_no_meeting_does_nothing(self):
+        self.write_dictation("recording")
+        self.run_mode()
+        self.assertEqual(self.calls(), "")
+        self.assertIn("nothing to do", self.err.getvalue())
+
+    def test_after_the_port_is_free_too(self):
+        self.set_owner("none")
+        stub = self.start_stub()
+        self.write_dictation("recording")
+        self.run_mode("--socket-stopped")
+        self.assertEqual(stub.wait(timeout=2), -9)
+
+    def test_exception_stops_voxtype(self):
+        stub = self.start_stub()
+        self.write_dictation("idle")
+
+        def boom(path):
+            raise RuntimeError("simulated bug")
+        self.guard.read_state = boom
+        self.run_mode()
+        self.assertEqual(stub.wait(timeout=2), -9)
+        self.assertIn("stopping Voxtype before the port goes", self.err.getvalue())
+
+    def test_spool_removed_after_a_socket_stop_kill(self):
+        stub = self.start_stub()
+        os.makedirs(os.path.join(self.vdir, "meeting-spool"))
+        self.write_state(b"recording\nabc")
+        self.run_mode()
+        stub.wait(timeout=2)
+        self.assertFalse(os.path.exists(os.path.join(self.vdir, "meeting-spool")))
+
+
 def percentile(values, p):
     values = sorted(values)
     return values[min(len(values) - 1, int(round(p / 100 * (len(values) - 1))))]
@@ -811,7 +1160,7 @@ class Timing(Env, unittest.TestCase):
         self.assertLess(max(decide), 300)
 
 
-def service_properties(runtime_root, runtime_directory=None):
+def service_properties(runtime_root, runtime_directory=None, voxtype_runtime=None):
     """The [Service] sandbox lines of the real unit, as systemd-run -p arguments (RuntimeDirectory=
     renamed to runtime_directory, so a test never writes the real stamp)."""
     props = []
@@ -825,6 +1174,8 @@ def service_properties(runtime_root, runtime_directory=None):
                 key = line.split("=", 1)[0]
                 if key == "RuntimeDirectory" and runtime_directory:
                     line = f"RuntimeDirectory={runtime_directory}"
+                if key == "ReadWritePaths" and voxtype_runtime:  # the test's Voxtype dir, never the real one
+                    line = f"ReadWritePaths=-{voxtype_runtime}"
                 if key not in ("Type", "ExecStart"):
                     props += ["-p", line.replace("%t", runtime_root).replace("%h", os.path.expanduser("~"))]
     return props
@@ -862,7 +1213,7 @@ class SystemdPath(unittest.TestCase):
                "-p", "StartLimitIntervalSec=0", "--service-type=oneshot"]
         cls.rtdir = f"amd-npu-mg-test-{os.getpid()}"
         cls.stamp = os.path.join(real_rt, cls.rtdir, "last")
-        cmd += service_properties(real_rt, cls.rtdir)
+        cmd += service_properties(real_rt, cls.rtdir, os.path.join(cls.runtime, "voxtype"))
         # Test scaffolding only (the times and calls logs): the real unit can write nothing but its
         # RuntimeDirectory=, which this also confirms (without it these writes fail with EROFS).
         cmd += ["-p", f"ReadWritePaths={cls.d}"]
@@ -955,6 +1306,66 @@ class SystemdPath(unittest.TestCase):
         self.wait_idle()
         with open(self.log) as f:
             self.assertIn("Another account", f.read())
+
+    def test_4_socket_stop_kills_before_the_port_is_released(self):
+        """A runtime test socket (in $XDG_RUNTIME_DIR/systemd/user, removed afterwards) with the real
+        unit's ExecStopPre=/ExecStopPost= pointed at the harness: stopping it kills a stub daemon that
+        is mid-meeting while the port is still bound."""
+        port = 47000 + os.getpid() % 1500 + 300
+        self.assertTrue(47000 <= port <= 49000)
+        name = f"amd-npu-mg-socktest-{os.getpid()}"
+        unit_dir = os.path.join(os.environ["XDG_RUNTIME_DIR"], "systemd", "user")
+        os.makedirs(unit_dir, exist_ok=True)
+        probe = os.path.join(self.d, "probe.sh")
+        with open(probe, "w") as f:
+            f.write("#!/bin/sh\n"
+                    f"if ss -ltnH 'sport = :{port}' | grep -q .; then b=bound; else b=free; fi\n"
+                    f"echo \"$1 $(python3 -c 'import time; print(time.monotonic_ns())') $b\" >> {self.d}/sock.log\n")
+        os.chmod(probe, 0o755)
+        env = {"XDG_RUNTIME_DIR": self.runtime, "XDG_CONFIG_HOME": self.cfg, "PATH": f"{FAKEBIN}:/usr/bin",
+               "FAKE_LOG": self.log, "MG_PROC_NET": f"{self.tcp}:{self.tcp6}", "MG_ALLOWED_FILE": self.allowed,
+               "MG_TIMES": self.times, "MG_GUARD": GUARD_PATH}
+        envlines = "".join(f"Environment={k}={v}\n" for k, v in env.items())
+        harness = f"/usr/bin/python3 -I {os.path.join(HERE, 'guard_harness.py')}"
+        with open(os.path.join(ROOT, "systemd", "amd-npu-proxy.socket")) as f:
+            real = f.read()
+        self.assertIn("ExecStopPre=-/usr/bin/python3 -I %h/.local/share/amd-npu/meeting-guard.py --socket-stop", real)
+        with open(os.path.join(unit_dir, name + ".socket"), "w") as f:
+            f.write(f"[Socket]\nListenStream=127.0.0.1:{port}\nService={name}.service\n{envlines}"
+                    f"ExecStopPre={probe} pre\nExecStopPre=-{harness} --socket-stop\n"
+                    f"ExecStopPost={probe} post\nExecStopPost=-{harness} --socket-stopped\n")
+        with open(os.path.join(unit_dir, name + ".service"), "w") as f:
+            f.write("[Service]\nExecStart=/bin/true\n")
+
+        def cleanup():
+            subprocess.run(["systemctl", "--user", "stop", f"{name}.socket"], stderr=subprocess.DEVNULL)
+            for ext in (".socket", ".service"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(unit_dir, name + ext))
+            subprocess.run(["systemctl", "--user", "daemon-reload"])
+            subprocess.run(["systemctl", "--user", "reset-failed", f"{name}.socket", f"{name}.service"],
+                           stderr=subprocess.DEVNULL)
+        self.addCleanup(cleanup)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "--user", "start", f"{name}.socket"], check=True)
+        self.set_owner("own")  # the port is ours until the socket goes: the guard must not need "other"
+        p = self.stub()
+        self.write(p, "recording\\nsock")  # the path unit's guard sees our port: nothing to do
+        self.wait_idle()
+        self.assertIsNone(p.poll())
+        open(self.times, "w").close()
+        subprocess.run(["systemctl", "--user", "stop", f"{name}.socket"], check=True)
+        self.assertIsNotNone(p.wait(timeout=3))
+        with open(os.path.join(self.d, "sock.log")) as f:
+            log = dict((line.split()[0], line.split()[1:]) for line in f)
+        with open(self.times) as f:
+            decide = [int(line.split()[1]) for line in f if line.startswith("decide")]
+        self.assertEqual(log["pre"][1], "bound")
+        self.assertEqual(log["post"][1], "free")
+        self.assertTrue(decide, "the socket-stop guard never decided to kill")
+        self.assertLess(decide[0], int(log["post"][0]))  # killed before the port was free
+        sys.stderr.write(f"\n  socket stop: kill decided {(decide[0] - int(log['pre'][0])) / 1e6:.1f} ms after "
+                         f"ExecStopPre began, port released {(int(log['post'][0]) - decide[0]) / 1e6:.1f} ms later\n")
 
     def test_3_rename_and_recreated_folder(self):
         self.set_owner("none")

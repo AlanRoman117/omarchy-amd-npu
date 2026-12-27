@@ -150,6 +150,16 @@ check "status --json still one is-active call" [ "$(grep -c 'is-active' "$FAKE_L
 echo "$now late none abc-3 $now" >"$S"
 out=$(status_text)
 check "late: says Voxtype restarted, plus the usual warning" bash -c 'grep -q "couldn.t be left stopped safely, so it restarted" <<<"$1" && grep -q "meeting guard stopped a Voxtype meeting" <<<"$1"' _ "$out"
+echo "$now stopped closing abc-4 $now" >"$S"
+check "socket-stop kill: says the port was being released" grep -q "meeting guard stopped a Voxtype meeting (port 52625 was being released while it recorded)" <<<"$(status_text)"
+echo "$now stopped closing - $now dictation" >"$S"
+out=$(status_text)
+check "dictation kill: says mid-dictation, no meeting to discard" bash -c 'grep -q "meeting guard stopped Voxtype mid-dictation (port 52625 was being released while it recorded); that recording wasn.t sent" <<<"$1" && ! grep -q "recover --discard" <<<"$1"' _ "$out"
+echo "$now halted closing abc-5 $now meeting" >"$S"
+out=$(FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=failed" status_text)
+check "mid-meeting release halt: the accurate reason" bash -c 'grep -q "port 52625 was released mid-meeting; the meeting guard stopped Voxtype first and left it stopped so it can.t carry the meeting on" <<<"$1" && ! grep -q "a meeting started again after its restart" <<<"$1"' _ "$out"
+echo "$now stopped other abc-6 $now bogus" >"$S"
+check "an unknown kind is ignored" bash -c '! grep -q "meeting guard stopped" <<<"$1"' _ "$(status_text)"
 echo "$((now - 7200)) stopped other - $now" >"$S"
 check "older than an hour: not shown" bash -c '! grep -q "meeting guard stopped" <<<"$1"' _ "$(status_text)"
 echo "x[\$(touch $T/pwned2)] stopped other - 1" >"$S"

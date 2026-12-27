@@ -10,6 +10,11 @@ Omarchy theme's colours. While the model works there is a small pulse, a cursor 
 and new words arrive in the accent colour and settle to the text colour. AMD_NPU_CHAT_ANIM=0 or
 --no-anim turns the animations off; NO_COLOR drops the colours; TERM=dumb gets plain wrapped text;
 piped output is the plain answer, unchanged. Standard library only.
+
+Every request checks who answers before a byte is sent: the server end of that exact TCP
+connection must belong to this account (connection_owned), the same check lib/proxy.py makes on
+its own upstream connections. So if port 52625 changes hands while the chat is open, the next
+message and the conversation so far are never sent to the new listener.
 """
 
 import functools
@@ -21,6 +26,7 @@ import select
 import signal
 import socket
 import stat
+import struct
 import sys
 import termios
 import time
@@ -1030,6 +1036,60 @@ class Reply:
         return events
 
 
+# --- who answers -------------------------------------------------------------------------------
+# The chat connects to 127.0.0.1:52625, which is plain TCP: anything listening there gets the
+# whole conversation. Checked per connection, after connect() and before sending, on the
+# connection's full 4-tuple, which can't change while the connection lives (no window between
+# check and use). Same logic as lib/proxy.py's upstream_connection_owned (tests/test_chat.py
+# checks they agree). PROC_NET_TCP is replaced by the tests.
+
+PROC_NET_TCP = "/proc/net/tcp"
+NOT_OURS = "port {port} isn't held by your account; stopped before sending"
+
+
+def proc_net_addr(ip, port):
+    """An IPv4 address and port as /proc/net/tcp prints them (host-order hex, 127.0.0.1 is 0100007F)."""
+    return "%08X:%04X" % (struct.unpack("=I", socket.inet_aton(ip))[0], port)
+
+
+def match_peer_uid(lines, local, remote):
+    """The UID of the one ESTABLISHED socket whose local end is `local` and remote end is `remote`,
+    or None if there isn't exactly one."""
+    want_local, want_remote = proc_net_addr(*local), proc_net_addr(*remote)
+    uids = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) > 7 and fields[1] == want_local and fields[2] == want_remote and fields[3] == "01":
+            uids.append(fields[7])
+    return int(uids[0]) if len(uids) == 1 and uids[0].isdigit() else None
+
+
+def connection_owned(sock, wait=0.05):
+    """True if the server end of this connected socket belongs to this account. Retries until that
+    end shows our UID or `wait` seconds pass (older kernels show UID 0 for a connection not accepted
+    yet, so a first foreign answer isn't final), then fails closed. IPv4 only (the server is
+    127.0.0.1); anything else is False."""
+    try:
+        if sock.family != socket.AF_INET:
+            return False
+        ours, theirs = sock.getsockname()[:2], sock.getpeername()[:2]
+    except OSError:
+        return False
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            with open(PROC_NET_TCP) as f:
+                next(f)
+                uid = match_peer_uid(f, theirs, ours)  # the server's socket: local = them, remote = us
+        except (OSError, ValueError, StopIteration, UnicodeDecodeError):
+            uid = None
+        if uid == os.getuid():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.001)
+
+
 class Stream:
     """One streamed answer, read from a plain socket in the main thread.
 
@@ -1048,6 +1108,9 @@ class Stream:
         data = json.dumps(body).encode()
         self.reply = Reply()
         self.sock = socket.create_connection((parts.hostname, port), timeout=10)
+        if not connection_owned(self.sock):
+            self.sock.close()
+            raise ConnectionRefusedError(NOT_OURS.format(port=port))
         self.sock.settimeout(self.IDLE)
         self.poll = select.poll()
         self.poll.register(self.sock, select.POLLIN)

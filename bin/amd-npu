@@ -10,7 +10,7 @@ set -euo pipefail
 # Local API calls must never go through an HTTP proxy from the environment.
 export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}" NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
 
-VERSION=0.15.0
+VERSION=0.15.1
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 
@@ -44,8 +44,9 @@ MEETING_PATH_FILE="$CONFIG_HOME/systemd/user/$MEETING_PATH"
 MEETING_SVC="amd-npu-meeting-guard.service"
 MEETING_SVC_FILE="$CONFIG_HOME/systemd/user/$MEETING_SVC"
 # Written by meeting-guard.py when it acts, in the service's RuntimeDirectory=:
-# "<epoch> <stopped|failed|halted|late> <other|none> <meeting id or -> <epoch>" (halted: it stopped
-# voxtype.service after a repeat; late: a repeat, but too long after the kill to stop it safely).
+# "<epoch> <stopped|failed|halted|late> <other|none|closing> <meeting id or -> <epoch>" (closing: the
+# socket's ExecStopPre stopped Voxtype mid-recording; halted: it stopped voxtype.service after a
+# repeat; late: a repeat, but too long after the kill to stop it safely).
 # Empty without XDG_RUNTIME_DIR (the guard itself exits then): never a shared /tmp path.
 MEETING_STAMP_DIR="${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/amd-npu-meeting-guard}"
 MEETING_STAMP="${MEETING_STAMP_DIR:+$MEETING_STAMP_DIR/last}"
@@ -321,7 +322,8 @@ voxtype_engine() {
   local e=whisper
   [[ -f $VOXTYPE_CONFIG ]] && e=$(VOX_SECTION=. voxtype_cfg get engine)
   case $e in
-    parakeet|moonshine|sensevoice|paraformer|dolphin|omnilingual|cohere|gguf|openvino|soniox) echo "$e" ;;
+    # Voxtype 1.4 added the cloud engines deepgram, xai, assemblyai, elevenlabs and voxtype-cloud.
+    parakeet|moonshine|sensevoice|paraformer|dolphin|omnilingual|cohere|gguf|openvino|soniox|deepgram|xai|assemblyai|elevenlabs|voxtype-cloud) echo "$e" ;;
     *) echo whisper ;;
   esac
 }
@@ -729,13 +731,15 @@ voxtype_running() {
 # The meeting guard's last action this boot, if it was in the past hour: "<HH:MM> <result> <owner> <id>".
 meeting_guard_last() {
   [[ -n $MEETING_STAMP && -f $MEETING_STAMP && ! -L $MEETING_STAMP && -O $MEETING_STAMP ]] || return 0
-  local epoch result owner id notified now
-  read -r epoch result owner id notified <"$MEETING_STAMP" 2>/dev/null || true
+  local epoch result owner id notified kind now
+  read -r epoch result owner id notified kind <"$MEETING_STAMP" 2>/dev/null || true
+  [[ -z $kind ]] && kind=meeting  # stamps from 0.15.0 have no kind
+  [[ $kind =~ ^(meeting|dictation)$ ]] || return 0
   # The file is ours, but never let its contents reach arithmetic unchecked.
-  [[ $epoch =~ ^[0-9]{1,12}$ && $result =~ ^(stopped|failed|halted|late)$ && $owner =~ ^(other|none)$ && $id =~ ^([A-Za-z0-9_-]{1,64}|-)$ ]] || return 0
+  [[ $epoch =~ ^[0-9]{1,12}$ && $result =~ ^(stopped|failed|halted|late)$ && $owner =~ ^(other|none|closing)$ && $id =~ ^([A-Za-z0-9_-]{1,64}|-)$ ]] || return 0
   now=$(date +%s)
   (( now - 10#$epoch < 3600 )) || return 0
-  echo "$(date -d "@$epoch" +%H:%M) $result $owner $id"
+  echo "$(date -d "@$epoch" +%H:%M) $result $owner $id $kind"
 }
 
 
@@ -1291,8 +1295,13 @@ cmd_status() {
     if [[ -n $last ]]; then
       local -a lastf; read -r -a lastf <<<"$last"
       local why="nothing held port $PORT for this account"; [[ ${lastf[2]} == other ]] && why="another account held port $PORT"
+      [[ ${lastf[2]} == closing ]] && why="port $PORT was being released while it recorded"
       local discard; discard="voxtype meeting recover --discard $([[ ${lastf[3]} == - ]] && echo '<id>' || echo "${lastf[3]}")"
-      if [[ ${lastf[1]} == failed ]]; then bad "At ${lastf[0]} the meeting guard couldn't stop a Voxtype meeting ($why): journalctl --user -u $MEETING_SVC"; ready=1
+      if [[ ${lastf[4]} == dictation ]]; then
+        warn "At ${lastf[0]} the meeting guard stopped Voxtype mid-dictation ($why); that recording wasn't sent"
+      elif [[ ${lastf[1]} == halted && ${lastf[2]} == closing ]] && ((!vox_up)); then
+        bad "At ${lastf[0]} port $PORT was released mid-meeting; the meeting guard stopped Voxtype first and left it stopped so it can't carry the meeting on (dictation too). Once the port line above is green, run systemctl --user start voxtype. If you haven't yet, delete the leftover: $discard ('voxtype meeting recover' lists what's left; never --finish, and don't press Finish on Voxtype's notice: it sends the kept audio)"; ready=1
+      elif [[ ${lastf[1]} == failed ]]; then bad "At ${lastf[0]} the meeting guard couldn't stop a Voxtype meeting ($why): journalctl --user -u $MEETING_SVC"; ready=1
       elif [[ ${lastf[1]} == halted ]] && ((!vox_up)); then
         bad "At ${lastf[0]} the meeting guard stopped Voxtype ($why, and a meeting started again after its restart). Voxtype stays stopped, dictation too: once the port line above is green, run systemctl --user start voxtype. If you haven't yet, delete the leftovers: $discard ('voxtype meeting recover' lists what's left; never --finish, and don't press Finish on Voxtype's notice: it sends the kept audio)"; ready=1
       else
