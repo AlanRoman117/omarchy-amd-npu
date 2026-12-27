@@ -141,9 +141,10 @@ Panel {
   // Voxtype's daemon isn't running (voxtype.service failed or inactive, e.g. after the meeting guard
   // stopped it). Only when the CLI says so (voxtypeRunning) and Voxtype is set up (backend not "-").
   readonly property bool voxStopped: info.voxtypeRunning === false && !!info.backend && info.backend !== "-"
-  // bin/amd-npu's meetingGuard: null when there's nothing to guard (meetings off, or Voxtype doesn't
-  // send here); "off" (the path unit isn't running) and "blind" (state_file disabled) only while
-  // Voxtype's meetings are on.
+  // bin/amd-npu's meetingGuard: null when meetings are off or Voxtype doesn't send here; otherwise
+  // "active", "off" (the path unit isn't running) or "blind" (state_file disabled). Voxtype meetings
+  // aren't supported with the plugin (0.15.2): any non-null value is a red line on the card.
+  readonly property bool meetingsOn: typeof info.meetingGuard === "string"
   readonly property bool meetingGuardDown: info.meetingGuard === "off" || info.meetingGuard === "blind"
   // "foreign": another account listens where 127.0.0.1:52625 traffic would go (loopback, 0.0.0.0,
   // ::, ::1 or ::ffff:127.0.0.1; port hex CD91). It would receive the audio and choose the text
@@ -1075,13 +1076,13 @@ Panel {
             width: parent.width
           }
 
-          // Voxtype's meetings are on but the meeting guard can't protect them.
+          // Voxtype's meetings are on: not supported with the plugin (they're stopped at their start).
           Text {
-            visible: !root.setupMode && root.meetingGuardDown
+            visible: !root.setupMode && root.meetingsOn
             textFormat: Text.PlainText
-            text: root.info.meetingGuard === "blind"
-              ? "Meeting guard blind: Voxtype's state_file is disabled, so meetings aren't guarded (amd-npu doctor)"
-              : "Meeting guard off while Voxtype meetings are on: run amd-npu enable"
+            text: "Voxtype meetings aren't supported with the NPU plugin: any meeting is stopped at its start. Turn them off in Voxtype's Settings panel."
+              + (root.info.meetingGuard === "off" ? " The meeting guard isn't running either: run amd-npu enable."
+              : root.info.meetingGuard === "blind" ? " With Voxtype's state_file disabled the guard may miss one (amd-npu doctor)." : "")
             color: Commons.Color.urgent
             font.family: root.bar.fontFamily
             font.pixelSize: Style.font.bodySmall

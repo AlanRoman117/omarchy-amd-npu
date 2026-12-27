@@ -10,7 +10,7 @@ set -euo pipefail
 # Local API calls must never go through an HTTP proxy from the environment.
 export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}" NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
 
-VERSION=0.15.1
+VERSION=0.15.2
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 
@@ -44,7 +44,7 @@ MEETING_PATH_FILE="$CONFIG_HOME/systemd/user/$MEETING_PATH"
 MEETING_SVC="amd-npu-meeting-guard.service"
 MEETING_SVC_FILE="$CONFIG_HOME/systemd/user/$MEETING_SVC"
 # Written by meeting-guard.py when it acts, in the service's RuntimeDirectory=:
-# "<epoch> <stopped|failed|halted|late> <other|none|closing> <meeting id or -> <epoch>" (closing: the
+# "<epoch> <stopped|failed|halted|late> <own|other|none|closing> <meeting id or -> <epoch>" (closing: the
 # socket's ExecStopPre stopped Voxtype mid-recording; halted: it stopped voxtype.service after a
 # repeat; late: a repeat, but too long after the kill to stop it safely).
 # Empty without XDG_RUNTIME_DIR (the guard itself exits then): never a shared /tmp path.
@@ -684,6 +684,10 @@ install_stale() {
 }
 
 # --- meeting guard ----------------------------------------------------------
+# Voxtype meetings aren't supported with the NPU plugin (0.15.2, HANCORE's review of 0.15.1): their
+# requests can't verify who receives the audio, so meetings fail closed. The guard stops any meeting
+# that would send here at its start, whoever holds the port.
+MEETINGS_UNSUPPORTED="Voxtype meetings aren't supported with the NPU plugin: any meeting is stopped at its start. Turn them off: set [meeting] enabled = false in Voxtype's config (or in its Settings panel)."
 # Voxtype has no pre-meeting hook, so the dictation guard never runs for meetings. Instead a path unit
 # (inotify, nothing runs in between) starts lib/meeting-guard.py at every write of Voxtype's
 # meeting_state; if a meeting runs, Voxtype sends here and port 52625 isn't this account's, it kills
@@ -692,14 +696,15 @@ install_stale() {
 # Starts (or restarts, so an updated unit's watch is set up afresh) the path unit, then runs the guard
 # once for a meeting that may already be running, since a path unit only reacts to changes.
 meeting_guard_on() {
-  echo "  The meeting guard ($MEETING_PATH) watches Voxtype's meeting state. If a Voxtype meeting"
-  echo "    starts while port $PORT isn't held by this account, it kills Voxtype at once, so the meeting"
-  echo "    audio isn't sent, and tells you; a second time within 2 minutes it leaves Voxtype stopped"
-  echo "    until you start it again. It changes none of Voxtype's settings. 'amd-npu disable' removes it."
+  echo "  Voxtype meetings aren't supported with the NPU plugin (amd-npu can't verify who receives meeting"
+  echo "    audio). The meeting guard ($MEETING_PATH) stops Voxtype at once if a meeting starts that would"
+  echo "    send here, before its first audio goes out, and tells you; a second time within 2 minutes it"
+  echo "    leaves Voxtype stopped until you start it again. It changes none of Voxtype's settings."
+  echo "    'amd-npu disable' removes it."
   systemctl --user enable "$MEETING_PATH" >/dev/null 2>&1 || true
   if systemctl --user restart "$MEETING_PATH" >/dev/null 2>&1; then
     systemctl --user start "$MEETING_SVC" >/dev/null 2>&1 || true
-    ok "Meeting guard on: a Voxtype meeting is killed at its start if port $PORT isn't this account's"
+    ok "Meeting guard on: a Voxtype meeting that would send here is stopped at its start"
   else
     bad "The meeting guard didn't start (journalctl --user -u $MEETING_PATH)"
   fi
@@ -736,7 +741,7 @@ meeting_guard_last() {
   [[ -z $kind ]] && kind=meeting  # stamps from 0.15.0 have no kind
   [[ $kind =~ ^(meeting|dictation)$ ]] || return 0
   # The file is ours, but never let its contents reach arithmetic unchecked.
-  [[ $epoch =~ ^[0-9]{1,12}$ && $result =~ ^(stopped|failed|halted|late)$ && $owner =~ ^(other|none|closing)$ && $id =~ ^([A-Za-z0-9_-]{1,64}|-)$ ]] || return 0
+  [[ $epoch =~ ^[0-9]{1,12}$ && $result =~ ^(stopped|failed|halted|late)$ && $owner =~ ^(own|other|none|closing)$ && $id =~ ^([A-Za-z0-9_-]{1,64}|-)$ ]] || return 0
   now=$(date +%s)
   (( now - 10#$epoch < 3600 )) || return 0
   echo "$(date -d "@$epoch" +%H:%M) $result $owner $id $kind"
@@ -1128,6 +1133,11 @@ cmd_enable() {
   else
     note "Voxtype isn't set up. Run 'omarchy voxtype install', then 'amd-npu enable' again."
   fi
+  # Not offered as a switch: nothing leaks if meetings stay on (the guard stops them), and turning
+  # them off is one click in Voxtype's Settings panel, without another saved-and-restored setting here.
+  if [[ -f $VOXTYPE_CONFIG ]] && voxtype_points_here && [[ $(VOX_SECTION=meeting voxtype_cfg get enabled) == true ]]; then
+    warn "$MEETINGS_UNSUPPORTED"
+  fi
 
   refresh_widget
   echo
@@ -1281,20 +1291,17 @@ cmd_status() {
   if voxtype_points_here; then
     meeting_facts
     local mg=("${vst[1]-}" "${vst[2]-}") last
-    if [[ ${mg[0]-} == active ]]; then ok "Meeting guard on ($MEETING_PATH): a Voxtype meeting is stopped as it starts if port $PORT isn't this account's"
-    elif ((MG_ON)); then bad "Meeting guard not running ($MEETING_PATH ${mg[0]:-missing}): run 'amd-npu enable'"; ready=1
-    else note "Meeting guard not running ($MEETING_PATH); Voxtype's meetings are off, so nothing is exposed ('amd-npu enable' starts it)"; fi
+    # Meetings aren't supported here (0.15.2): with them on, that's red, whatever the guard does.
+    ((MG_ON)) && { bad "$MEETINGS_UNSUPPORTED"; ready=1; }
+    if [[ ${mg[0]-} == active ]]; then ok "Meeting guard on ($MEETING_PATH): a Voxtype meeting that would send here is stopped at its start"
+    elif ((MG_ON)); then bad "Meeting guard not running ($MEETING_PATH ${mg[0]:-missing}), so a meeting would not even be stopped: run 'amd-npu enable'"; ready=1
+    else note "Meeting guard not running ($MEETING_PATH); Voxtype's meetings are off ('amd-npu enable' starts it)"; fi
     [[ ${mg[1]-} == failed ]] && { bad "The meeting guard failed on its last run: journalctl --user -u $MEETING_SVC"; ready=1; }
-    if ((MG_ON)); then
-      warn "Voxtype meeting mode is on: meetings $([[ $(voxtype_engine) == whisper ]] && echo "are sent to the NPU too" || echo "can be sent to the NPU too (meeting start --engine whisper)"). The meeting guard covers their start: it kills Voxtype before the first chunk is sent if port $PORT isn't this account's (Voxtype has no pre-meeting hook). If port $PORT is released mid-meeting, Voxtype is stopped first and left stopped. Not covered: a start slower than one chunk, and file commands (voxtype meeting import, retranscribe, recover --finish, voxtype transcribe <file>). See the README."
-      ((MG_BLIND)) && warn "Voxtype's state_file is disabled, so it writes no meeting_state and the meeting guard can't see a meeting start: set state_file = \"auto\" (Voxtype's default) at the top of its config"
-      [[ -n $MG_CHUNK ]] && (( 10#$MG_CHUNK < 15 )) &&
-        warn "Voxtype's meeting.chunk_duration_secs is $MG_CHUNK: the first audio is sent that many seconds after recording starts, and a slow meeting start (an ML diarizer loading) can use up that margin before the guard runs. Keep it at 15 or more (default 30)"
-    fi
+    ((MG_ON && MG_BLIND)) && warn "Voxtype's state_file is disabled, so it writes no meeting_state: the meeting guard may miss a meeting start (it still sees Voxtype 1.4's start trigger)"
     last=$mglast
     if [[ -n $last ]]; then
       local -a lastf; read -r -a lastf <<<"$last"
-      local why="nothing held port $PORT for this account"; [[ ${lastf[2]} == other ]] && why="another account held port $PORT"
+      local why="meetings aren't supported with the NPU plugin"
       [[ ${lastf[2]} == closing ]] && why="port $PORT was being released while it recorded"
       local discard; discard="voxtype meeting recover --discard $([[ ${lastf[3]} == - ]] && echo '<id>' || echo "${lastf[3]}")"
       if [[ ${lastf[4]} == dictation ]]; then
@@ -1303,10 +1310,10 @@ cmd_status() {
         bad "At ${lastf[0]} port $PORT was released mid-meeting; the meeting guard stopped Voxtype first and left it stopped so it can't carry the meeting on (dictation too). Once the port line above is green, run systemctl --user start voxtype. If you haven't yet, delete the leftover: $discard ('voxtype meeting recover' lists what's left; never --finish, and don't press Finish on Voxtype's notice: it sends the kept audio)"; ready=1
       elif [[ ${lastf[1]} == failed ]]; then bad "At ${lastf[0]} the meeting guard couldn't stop a Voxtype meeting ($why): journalctl --user -u $MEETING_SVC"; ready=1
       elif [[ ${lastf[1]} == halted ]] && ((!vox_up)); then
-        bad "At ${lastf[0]} the meeting guard stopped Voxtype ($why, and a meeting started again after its restart). Voxtype stays stopped, dictation too: once the port line above is green, run systemctl --user start voxtype. If you haven't yet, delete the leftovers: $discard ('voxtype meeting recover' lists what's left; never --finish, and don't press Finish on Voxtype's notice: it sends the kept audio)"; ready=1
+        bad "At ${lastf[0]} the meeting guard stopped Voxtype ($why, and a meeting started again after its restart). Voxtype stays stopped, dictation too: turn meetings off, then run systemctl --user start voxtype. If you haven't yet, delete the leftovers: $discard ('voxtype meeting recover' lists what's left; never --finish, and don't press Finish on Voxtype's notice: it sends the kept audio)"; ready=1
       else
         [[ ${lastf[1]} == late ]] && warn "At ${lastf[0]} a Voxtype meeting started again within 2 minutes of the meeting guard's kill, and Voxtype couldn't be left stopped safely, so it restarted: end the call or turn auto-record off"
-        warn "At ${lastf[0]} the meeting guard stopped a Voxtype meeting ($why). If you haven't yet, delete the leftover: $discard ('voxtype meeting recover' lists what's left; never --finish, and don't press Finish on Voxtype's notice until the port line above is green: it sends the kept audio)"; fi
+        warn "At ${lastf[0]} the meeting guard stopped a Voxtype meeting ($why). If you haven't yet, delete the leftover: $discard ('voxtype meeting recover' lists what's left; never --finish, and don't press Finish on Voxtype's notice: it would send the kept audio)"; fi
     fi
     voxtype_on_npu && [[ $(voxtype_cfg get eager_processing) == true ]] &&
       note "Voxtype eager_processing is on: about one extra NPU request per 5 s while you talk, and a failed chunk silently drops that part of your text (set it to false)"

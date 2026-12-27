@@ -81,29 +81,31 @@ check "one is-active call still fills proxy, portHeld and service" [ "$(jq -r '[
 : >"$FAKE_LOG"; json >/dev/null
 check "status --json calls is-active once" [ "$(grep -c 'is-active' "$FAKE_LOG")" = 1 ]
 
-echo "status text"
-config 'state_file = "disabled"' $'enabled = true\nchunk_duration_secs = 10'
-out=$(status_text)
-check "guard on line" grep -q "Meeting guard on (amd-npu-meeting-guard.path)" <<<"$out"
-check "new meeting wording (covers start, mid-meeting release, residual risks)" grep -q "The meeting guard covers their start.*released mid-meeting, Voxtype is stopped first and left stopped. Not covered: a start slower" <<<"$out"
-check "old wording gone" bash -c '! grep -q "the dictation guard doesn.t run for them" <<<"$1"' _ "$out"
-check "state_file warning" grep -q "state_file is disabled, so it writes no meeting_state" <<<"$out"
-check "chunk warning" grep -q "chunk_duration_secs is 10" <<<"$out"
-config "" $'enabled = true\nchunk_duration_secs = 15'
-check "no chunk warning at 15" bash -c '! grep -q "chunk_duration_secs is" <<<"$1"' _ "$(status_text)"
-config "" $'enabled = true\nchunk_duration_secs = "x[$(touch '"$T"'/pwned)]"'
-out=$(status_text)
-check "a hostile chunk value never reaches arithmetic" [ ! -e "$T/pwned" ]
-check "and gives no chunk warning" bash -c '! grep -q "chunk_duration_secs is" <<<"$1"' _ "$out"
-config "" $'enabled = true\nchunk_duration_secs = 5'
-check "the minimum (5) warns" grep -q "chunk_duration_secs is 5:" <<<"$(status_text)"
-export FAKE_ACTIVE=""
+echo "status text (0.15.2: meetings aren't supported)"
+UNSUP="Voxtype meetings aren't supported with the NPU plugin: any meeting is stopped at its start. Turn them off: set \[meeting\] enabled = false in Voxtype's config (or in its Settings panel)."
 config "" "enabled = true"
 out=$(status_text); rc=$("$CLI" status >/dev/null 2>&1; echo $?)
-check "meetings on and guard not running: red" grep -q "Meeting guard not running (amd-npu-meeting-guard.path inactive): run 'amd-npu enable'" <<<"$out"
+check "meetings on: the red 'not supported' line" bash -c 'grep -q "✗ $2" <<<"$1"' _ "$out" "$UNSUP"
 check "and status fails" [ "$rc" != 0 ]
+check "guard on line, no protection claim" grep -q "Meeting guard on (amd-npu-meeting-guard.path): a Voxtype meeting that would send here is stopped at its start" <<<"$out"
+check "no claim that meetings are covered or protected" bash -c '! grep -iqE "guard covers|covers their start|meetings are protected|is never sent|Not covered: a start slower" <<<"$1"' _ "$out"
+check "the old 0.15.1 warning is gone" bash -c '! grep -q "Voxtype meeting mode is on" <<<"$1"' _ "$out"
+check "no chunk-length advice any more" bash -c '! grep -q "chunk_duration_secs is" <<<"$1"' _ "$out"
+config 'state_file = "disabled"' "enabled = true"
+check "state_file disabled: the guard may miss a start" grep -q "state_file is disabled, so it writes no meeting_state: the meeting guard may miss a meeting start" <<<"$(status_text)"
+config "" $'enabled = true\nchunk_duration_secs = "x[$(touch '"$T"'/pwned)]"'
+status_text >/dev/null
+check "a hostile chunk value never reaches arithmetic" [ ! -e "$T/pwned" ]
 config "" "enabled = false"
-check "meetings off and guard not running: a note" grep -q "Voxtype's meetings are off, so nothing is exposed" <<<"$(status_text)"
+out=$(status_text)
+check "meetings off: no 'not supported' line" bash -c '! grep -q "aren.t supported" <<<"$1"' _ "$out"
+export FAKE_ACTIVE=""
+config "" "enabled = true"
+out=$(status_text)
+check "meetings on and guard not running: red" grep -q "Meeting guard not running (amd-npu-meeting-guard.path inactive), so a meeting would not even be stopped: run 'amd-npu enable'" <<<"$out"
+config "" "enabled = false"
+check "meetings off and guard not running: a note" grep -q "Meeting guard not running (amd-npu-meeting-guard.path); Voxtype's meetings are off ('amd-npu enable' starts it)" <<<"$(status_text)"
+check "enable says meetings aren't supported when they're on" bash -c 'sed -n "/^cmd_enable() {/,/^}/p" "$1" | grep -q "warn \"\$MEETINGS_UNSUPPORTED\""' _ "$CLI"
 export FAKE_ACTIVE="amd-npu-meeting-guard.path=active amd-npu-meeting-guard.service=failed"
 check "a failed guard run is red" grep -q "The meeting guard failed on its last run" <<<"$(status_text)"
 export FAKE_ACTIVE="amd-npu-meeting-guard.path=active"
@@ -114,12 +116,12 @@ mkdir -p "$XDG_RUNTIME_DIR/amd-npu-meeting-guard"
 S=$XDG_RUNTIME_DIR/amd-npu-meeting-guard/last
 now=$(date +%s)
 echo "$now stopped other 3f2a-11 $now" >"$S"
-check "stopped: shown with the discard command" grep -q "the meeting guard stopped a Voxtype meeting (another account held port 52625). If you haven't yet, delete the leftover: voxtype meeting recover --discard 3f2a-11 ('voxtype meeting recover' lists what's left; never --finish, and don't press Finish on Voxtype's notice until the port line above is green" <<<"$(status_text)"
+check "stopped: shown with the discard command" grep -q "the meeting guard stopped a Voxtype meeting (meetings aren't supported with the NPU plugin). If you haven't yet, delete the leftover: voxtype meeting recover --discard 3f2a-11 ('voxtype meeting recover' lists what's left; never --finish, and don't press Finish on Voxtype's notice: it would send the kept audio)" <<<"$(status_text)"
 echo "$now failed none - $now" >"$S"
-check "failed: red" grep -q "the meeting guard couldn't stop a Voxtype meeting (nothing held port 52625 for this account)" <<<"$(status_text)"
+check "failed: red" grep -q "the meeting guard couldn't stop a Voxtype meeting (meetings aren't supported with the NPU plugin)" <<<"$(status_text)"
 echo "$now halted other abc-2 $now" >"$S"
 out=$(status_text)
-check "halted, Voxtype still stopped: red, with how to start it" grep -q "the meeting guard stopped Voxtype (another account held port 52625, and a meeting started again after its restart). Voxtype stays stopped, dictation too: once the port line above is green, run systemctl --user start voxtype. If you haven't yet, delete the leftovers" <<<"$out"
+check "halted, Voxtype still stopped: red, with how to start it" grep -q "the meeting guard stopped Voxtype (meetings aren't supported with the NPU plugin, and a meeting started again after its restart). Voxtype stays stopped, dictation too: turn meetings off, then run systemctl --user start voxtype. If you haven't yet, delete the leftovers" <<<"$out"
 check "halted: says not to press Finish" grep -q "don't press Finish" <<<"$out"
 FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=active" check "halted, Voxtype started again: only the warning" bash -c 'out=$("$1" status 2>&1); grep -q "meeting guard stopped a Voxtype meeting" <<<"$out" && ! grep -q "Voxtype stays stopped" <<<"$out"' _ "$CLI"
 echo "$now halted other abc-2 $now" >"$S"
@@ -201,8 +203,8 @@ out=$(bash -c 'source <(sed "/^case \${1:-help} in/,\$d" "$1"); ROOT=$2; meeting
 calls=$(cat "$FAKE_LOG")
 check "enables, restarts the path unit, runs the guard once" bash -c 'grep -qx "systemctl --user enable amd-npu-meeting-guard.path" <<<"$1" && grep -qx "systemctl --user restart amd-npu-meeting-guard.path" <<<"$1" && grep -qx "systemctl --user start amd-npu-meeting-guard.service" <<<"$1"' _ "$calls"
 check "in that order" bash -c '[ "$(grep -n "" <<<"$1" | grep -E "enable|restart|start amd" | cut -d: -f1 | tr "\n" " ")" = "1 2 3 " ]' _ "$calls"
-check "says plainly what it does" grep -q "Meeting guard on: a Voxtype meeting is killed at its start if port 52625 isn't this account's" <<<"$out"
-check "and explains it first" grep -q "it kills Voxtype at once, so the meeting" <<<"$out"
+check "says plainly what it does" grep -q "Meeting guard on: a Voxtype meeting that would send here is stopped at its start" <<<"$out"
+check "and explains it first: meetings aren't supported" grep -q "Voxtype meetings aren't supported with the NPU plugin (amd-npu can't verify who receives meeting" <<<"$out"
 check "enable never restarts the socket" bash -c '! grep -nE "restart.*PROXY_SOCKET|restart \"\\\$PROXY_SOCKET" "$1"' _ "$CLI"
 
 echo "disable"
