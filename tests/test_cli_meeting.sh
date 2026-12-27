@@ -85,7 +85,7 @@ echo "status text"
 config 'state_file = "disabled"' $'enabled = true\nchunk_duration_secs = 10'
 out=$(status_text)
 check "guard on line" grep -q "Meeting guard on (amd-npu-meeting-guard.path)" <<<"$out"
-check "new meeting wording (covers start, residual risks)" grep -q "The meeting guard covers their start.*Not covered: the port lost in the middle of a meeting" <<<"$out"
+check "new meeting wording (covers start, mid-meeting release, residual risks)" grep -q "The meeting guard covers their start.*released mid-meeting, Voxtype is stopped first and left stopped. Not covered: a start slower" <<<"$out"
 check "old wording gone" bash -c '! grep -q "the dictation guard doesn.t run for them" <<<"$1"' _ "$out"
 check "state_file warning" grep -q "state_file is disabled, so it writes no meeting_state" <<<"$out"
 check "chunk warning" grep -q "chunk_duration_secs is 10" <<<"$out"
