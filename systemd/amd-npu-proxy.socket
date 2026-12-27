@@ -8,6 +8,13 @@ Documentation=https://github.com/AlanRoman117/omarchy-amd-npu
 [Socket]
 ListenStream=127.0.0.1:52625
 Service=amd-npu-proxy.service
+# Whenever this socket stops (stop, disable, remove, a failure such as the proxy's start limit, the
+# user manager shutting down), ExecStopPre= runs while 52625 is still bound, and the meeting guard
+# kills Voxtype (SIGKILL: a graceful stop would send its buffered audio) if it is in a meeting or a
+# dictation that sends here. So no audio is ever sent to the port once another account could take
+# it. ExecStopPost= checks again once the port is free. "-": a missing script never blocks the stop.
+ExecStopPre=-/usr/bin/python3 -I %h/.local/share/amd-npu/meeting-guard.py --socket-stop
+ExecStopPost=-/usr/bin/python3 -I %h/.local/share/amd-npu/meeting-guard.py --socket-stopped
 
 [Install]
 WantedBy=sockets.target

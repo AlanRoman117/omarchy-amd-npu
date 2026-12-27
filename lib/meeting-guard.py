@@ -380,6 +380,53 @@ def evaluate():
     return d
 
 
+def dictation_state():
+    """"idle", "busy" or "unknown", from Voxtype's state file (top-level state_file: "auto" is
+    voxtype/state; disabled, none, off or false means there is none). recording, transcribing and
+    streaming (and any word but idle) count as busy."""
+    sf = "auto"
+    try:
+        with open(config_path(), "rb") as f:
+            sf = tomllib.load(f).get("state_file", "auto")
+    except (OSError, ValueError):
+        pass
+    if isinstance(sf, bool):
+        sf = str(sf).lower()
+    if not isinstance(sf, str):
+        return "unknown"
+    if sf.strip().lower() in ("disabled", "none", "off", "false"):
+        return "unknown"
+    path = os.path.join(voxtype_dir(), "state") if sf.strip().lower() == "auto" else sf
+    try:
+        raw = read_small(path)[1]
+        word = raw.decode("utf-8").split("\n", 1)[0].strip().lower()
+    except (OSError, UnicodeDecodeError):
+        return "unknown"
+    return "idle" if word == "idle" else ("busy" if word else "unknown")
+
+
+def evaluate_socket_stop():
+    """For amd-npu-proxy.socket's ExecStopPre= (port 52625 still ours, about to be released) and
+    ExecStopPost= (just released): kill Voxtype if it sends here and is in a meeting or a dictation,
+    whatever the port's owner, so nothing more goes to the port once someone else could hold it.
+    An unknown state counts as busy."""
+    kind, word, mid = read_state(os.path.join(voxtype_dir(), "meeting_state"))
+    d = {"kill": False, "kind": kind, "word": word, "id": mid, "owner": "closing", "points": None, "pids": []}
+    meeting = kind in ("active", "unknown")
+    dictation = dictation_state()
+    d["what"] = "a meeting" if meeting else "a dictation"
+    if not meeting and dictation == "idle":
+        return d
+    d["pids"], start_ns = find_daemon()
+    if not d["pids"]:
+        return d  # no daemon: nothing is recording
+    d["points"] = points_here(d["pids"], start_ns)
+    d["kill"] = d["points"] != "no"
+    if d["kill"] and not meeting:
+        d["kind"], d["word"] = "dictation", dictation
+    return d
+
+
 def fail_closed():
     """After an unexpected error: kill unless the port is ours."""
     try:
@@ -537,6 +584,11 @@ def halt_service():
         except (OSError, subprocess.TimeoutExpired):
             return None
 
+    deadline = HALT_DEADLINE
+    r = systemctl("show", UNIT, "-p", "RestartUSec", "--value")
+    restart = parse_timespan(r.stdout) if r is not None and r.returncode == 0 else None
+    # Voxtype 1.4's own unit restarts after 1 s (Omarchy's 5 s): stop at most half way to the restart.
+    deadline = min(deadline, restart / 2) if restart is not None else min(deadline, 0.5)
     for attempt in range(3):
         r = systemctl("show", UNIT, "-p", "MainPID", "--value")
         if r is None or r.returncode != 0 or not r.stdout.strip().isdigit():
@@ -547,26 +599,68 @@ def halt_service():
             return "failed"
         systemctl("kill", "--signal=SIGKILL", UNIT)
         time.sleep(0.1)
-    if KILLED_AT is None or time.monotonic() - KILLED_AT > HALT_DEADLINE:
+    if KILLED_AT is None or time.monotonic() - KILLED_AT > deadline:
         return "late"
     r = systemctl("stop", UNIT, timeout=10)
     return "halted" if r is not None and r.returncode == 0 else "failed"
 
 
 REPEAT_WINDOW = 120  # seconds: a second kill this soon after the last one stops Voxtype's service
-HALT_DEADLINE = 2.0  # seconds after the kill; well inside RestartSec=5
+HALT_DEADLINE = 2.0  # seconds after the kill at most; less when voxtype.service restarts sooner
+
+
+def parse_timespan(text):
+    """Seconds in a systemd timespan as `systemctl show` prints it ("5s", "1min 30s", "100ms"), or
+    None for "infinity", empty or anything else."""
+    text = (text or "").strip()
+    units = {"us": 1e-6, "ms": 1e-3, "s": 1.0, "min": 60.0, "h": 3600.0}
+    parts = re.findall(r"(\d+(?:\.\d+)?)(us|ms|min|s|h)", text)
+    if not parts or re.sub(r"(\d+(?:\.\d+)?)(us|ms|min|s|h)|\s", "", text):
+        return 0.0 if text == "0" else None
+    return sum(float(n) * units[u] for n, u in parts)
+
+
+SPOOL_DIR = "meeting-spool"
+
+
+def discard_spool():
+    """Voxtype 1.4 mirrors a meeting's untranscribed audio to $XDG_RUNTIME_DIR/voxtype/meeting-spool/
+    (up to a chunk plus two pairs) and, when the daemon restarts within 2 minutes of dying, carries
+    the meeting on and transcribes that audio FIRST (src/meeting/spool.rs, live.rs; daemon.rs
+    start_meeting). After our kill that would hand the killed meeting's audio to whoever holds the
+    port then, seconds later, possibly before the guard can react. So once the daemon is dead the
+    spool goes, as Voxtype's own `spool::discard` does (remove the folder). Only a real folder of
+    this account is removed (rmtree doesn't follow links inside). Returns what happened."""
+    path = os.path.join(voxtype_dir(), SPOOL_DIR)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "none"
+    except OSError:
+        return "unreadable"
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return "skipped (not a folder of this account)"
+    import shutil
+    try:
+        shutil.rmtree(path)
+    except OSError as e:
+        return f"failed ({e.strerror})"
+    return "removed"
 
 
 def act(d):
     prev = read_stamp()
     result, restarts = stop_daemon(d["pids"])
     why = (f"another account is listening on port {PORT}" if d["owner"] == "other"
+           else f"port {PORT} is being released (amd-npu-proxy.socket stopping)" if d["owner"] == "closing"
            else f"nothing holds port {PORT} for this account (amd-npu-proxy.socket isn't running)")
     log(f"meeting_state {d['kind']} {d['word']!r}, [whisper] sends here: {d['points']}, {why}; "
         f"daemon pids {d['pids'] or 'none found'}: {result}")
     if result == "none":
         log("no Voxtype daemon is running, so nothing is recording (meeting_state was left by a stopped daemon)")
         return
+    if result == "stopped":
+        log(f"meeting spool (audio a restarted Voxtype 1.4 would send first): {discard_spool()}")
     now = int(time.time())
     repeat = (result == "stopped" and restarts and prev.get("result") in ("stopped", "halted", "late")
               and 0 <= now - int(prev["epoch"]) <= REPEAT_WINDOW)
@@ -601,6 +695,15 @@ def act(d):
     mid = d["id"] or "<id>"
     finish = (f" Don't press Finish on Voxtype's \"meeting didn't finish\" notice until 'amd-npu doctor' is green "
               f"(it would send any kept audio); delete the meeting instead: voxtype meeting recover --discard {mid}")
+    if d["owner"] == "closing":
+        stays = (" It was the second stop in 2 minutes, so Voxtype stays stopped (dictation too) until you run "
+                 "systemctl --user start voxtype." if result == "halted" else " It restarts in a few seconds.")
+        notify("Voxtype stopped",
+               f"amd-npu's port 52625 was being released (amd-npu-proxy.socket stopping) while Voxtype was in "
+               f"{d.get('what', 'a recording')}, so Voxtype was stopped first: no more audio goes to the port."
+               f"{stays} Run 'amd-npu enable' before you dictate again."
+               + (finish if d["kind"] != "dictation" else ""))
+        return
     if result == "halted":
         notify("Voxtype stopped",
                f"{first} A meeting started again after Voxtype's restart and was stopped a second time, so "
@@ -616,9 +719,24 @@ def act(d):
            f"{first} Voxtype was stopped at once (killed, so the audio it still held isn't sent).{restart} {fix}{finish}")
 
 
-def main():
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
     if not os.environ.get("XDG_RUNTIME_DIR"):
         log("XDG_RUNTIME_DIR isn't set (the user service manager always sets it); not checking /tmp")
+        return 0
+    if "--socket-stop" in argv or "--socket-stopped" in argv:
+        # amd-npu-proxy.socket's ExecStopPre= / ExecStopPost=: one check, no port test.
+        try:
+            d = evaluate_socket_stop()
+        except Exception as e:  # noqa: BLE001 - the port is going: when in doubt, stop Voxtype
+            log(f"unexpected error ({type(e).__name__}: {e}); stopping Voxtype before the port goes")
+            d = fail_closed()
+            d.update(owner="closing", what="a recording", kill=bool(d["pids"]))
+        if d["kill"]:
+            act(d)
+        else:
+            log(f"port {PORT} {'being released' if '--socket-stop' in argv else 'released'}: Voxtype is "
+                f"{'not running' if not d['pids'] and (d['kind'] in ('active', 'unknown')) else 'idle or not sending here'}; nothing to do")
         return 0
     path = os.path.join(voxtype_dir(), "meeting_state")
     for _ in range(ROUNDS):

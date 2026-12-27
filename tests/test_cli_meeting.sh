@@ -150,6 +150,8 @@ check "status --json still one is-active call" [ "$(grep -c 'is-active' "$FAKE_L
 echo "$now late none abc-3 $now" >"$S"
 out=$(status_text)
 check "late: says Voxtype restarted, plus the usual warning" bash -c 'grep -q "couldn.t be left stopped safely, so it restarted" <<<"$1" && grep -q "meeting guard stopped a Voxtype meeting" <<<"$1"' _ "$out"
+echo "$now stopped closing abc-4 $now" >"$S"
+check "socket-stop kill: says the port was being released" grep -q "meeting guard stopped a Voxtype meeting (port 52625 was being released while it recorded)" <<<"$(status_text)"
 echo "$((now - 7200)) stopped other - $now" >"$S"
 check "older than an hour: not shown" bash -c '! grep -q "meeting guard stopped" <<<"$1"' _ "$(status_text)"
 echo "x[\$(touch $T/pwned2)] stopped other - 1" >"$S"

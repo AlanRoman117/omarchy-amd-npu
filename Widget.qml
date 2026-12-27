@@ -330,7 +330,8 @@ Panel {
   // Voxtype's engine names as the product spells them.
   readonly property var engineNames: ({
     parakeet: "Parakeet", moonshine: "Moonshine", sensevoice: "SenseVoice", paraformer: "Paraformer",
-    dolphin: "Dolphin", omnilingual: "Omnilingual", cohere: "Cohere", gguf: "GGUF", openvino: "OpenVINO", soniox: "Soniox"
+    dolphin: "Dolphin", omnilingual: "Omnilingual", cohere: "Cohere", gguf: "GGUF", openvino: "OpenVINO", soniox: "Soniox",
+    deepgram: "Deepgram", xai: "xAI", assemblyai: "AssemblyAI", elevenlabs: "ElevenLabs", "voxtype-cloud": "Voxtype Cloud"
   })
   // The engine when it is not Whisper (Voxtype ignores [whisper] then), else "".
   function otherEngine() {

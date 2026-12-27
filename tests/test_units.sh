@@ -24,7 +24,12 @@ check "oneshot running python3 -I" grep -qx 'ExecStart=/usr/bin/python3 -I %h/.l
 check "no PrivateNetwork (would hide /proc/net/tcp's listeners)" bash -c '! grep -q "^PrivateNetwork" "$1"' _ "$S"
 check "no ProcSubset=pid (would hide /proc/net)" bash -c '! grep -q "^ProcSubset" "$1"' _ "$S"
 check "AF_UNIX only" grep -qx 'RestrictAddressFamilies=AF_UNIX' "$S"
-check "writes only its own RuntimeDirectory, kept between runs" bash -c 'grep -qx "RuntimeDirectory=amd-npu-meeting-guard" "$1" && grep -qx "RuntimeDirectoryPreserve=yes" "$1" && ! grep -q "^ReadWritePaths" "$1"' _ "$S"
+check "writes its own RuntimeDirectory (kept between runs) and Voxtype's runtime folder only" bash -c 'grep -qx "RuntimeDirectory=amd-npu-meeting-guard" "$1" && grep -qx "RuntimeDirectoryPreserve=yes" "$1" && [ "$(grep "^ReadWritePaths" "$1")" = "ReadWritePaths=-%t/voxtype" ]' _ "$S"
+K=$ROOT/systemd/amd-npu-proxy.socket
+out=$(systemd-analyze verify --user "$K" "$ROOT/systemd/amd-npu-proxy.service" 2>&1); rc=$?
+check "proxy socket + service: systemd-analyze verify clean" [ "$rc" = 0 -a -z "$out" ]
+check "socket: the guard runs before the port is released (ExecStopPre, failure ignored)" grep -qx 'ExecStopPre=-/usr/bin/python3 -I %h/.local/share/amd-npu/meeting-guard.py --socket-stop' "$K"
+check "socket: and again after (ExecStopPost)" grep -qx 'ExecStopPost=-/usr/bin/python3 -I %h/.local/share/amd-npu/meeting-guard.py --socket-stopped' "$K"
 check "pidfd_open and pidfd_send_signal are in @system-service" bash -c 'f=$(systemd-analyze syscall-filter @system-service @process 2>/dev/null); grep -qw pidfd_open <<<"$f" && grep -qw pidfd_send_signal <<<"$f"'
 echo "$pass passed, $fail failed"
 ((fail == 0))

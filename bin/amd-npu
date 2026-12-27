@@ -44,8 +44,9 @@ MEETING_PATH_FILE="$CONFIG_HOME/systemd/user/$MEETING_PATH"
 MEETING_SVC="amd-npu-meeting-guard.service"
 MEETING_SVC_FILE="$CONFIG_HOME/systemd/user/$MEETING_SVC"
 # Written by meeting-guard.py when it acts, in the service's RuntimeDirectory=:
-# "<epoch> <stopped|failed|halted|late> <other|none> <meeting id or -> <epoch>" (halted: it stopped
-# voxtype.service after a repeat; late: a repeat, but too long after the kill to stop it safely).
+# "<epoch> <stopped|failed|halted|late> <other|none|closing> <meeting id or -> <epoch>" (closing: the
+# socket's ExecStopPre stopped Voxtype mid-recording; halted: it stopped voxtype.service after a
+# repeat; late: a repeat, but too long after the kill to stop it safely).
 # Empty without XDG_RUNTIME_DIR (the guard itself exits then): never a shared /tmp path.
 MEETING_STAMP_DIR="${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/amd-npu-meeting-guard}"
 MEETING_STAMP="${MEETING_STAMP_DIR:+$MEETING_STAMP_DIR/last}"
@@ -321,7 +322,8 @@ voxtype_engine() {
   local e=whisper
   [[ -f $VOXTYPE_CONFIG ]] && e=$(VOX_SECTION=. voxtype_cfg get engine)
   case $e in
-    parakeet|moonshine|sensevoice|paraformer|dolphin|omnilingual|cohere|gguf|openvino|soniox) echo "$e" ;;
+    # Voxtype 1.4 added the cloud engines deepgram, xai, assemblyai, elevenlabs and voxtype-cloud.
+    parakeet|moonshine|sensevoice|paraformer|dolphin|omnilingual|cohere|gguf|openvino|soniox|deepgram|xai|assemblyai|elevenlabs|voxtype-cloud) echo "$e" ;;
     *) echo whisper ;;
   esac
 }
@@ -732,7 +734,7 @@ meeting_guard_last() {
   local epoch result owner id notified now
   read -r epoch result owner id notified <"$MEETING_STAMP" 2>/dev/null || true
   # The file is ours, but never let its contents reach arithmetic unchecked.
-  [[ $epoch =~ ^[0-9]{1,12}$ && $result =~ ^(stopped|failed|halted|late)$ && $owner =~ ^(other|none)$ && $id =~ ^([A-Za-z0-9_-]{1,64}|-)$ ]] || return 0
+  [[ $epoch =~ ^[0-9]{1,12}$ && $result =~ ^(stopped|failed|halted|late)$ && $owner =~ ^(other|none|closing)$ && $id =~ ^([A-Za-z0-9_-]{1,64}|-)$ ]] || return 0
   now=$(date +%s)
   (( now - 10#$epoch < 3600 )) || return 0
   echo "$(date -d "@$epoch" +%H:%M) $result $owner $id"
@@ -1291,6 +1293,7 @@ cmd_status() {
     if [[ -n $last ]]; then
       local -a lastf; read -r -a lastf <<<"$last"
       local why="nothing held port $PORT for this account"; [[ ${lastf[2]} == other ]] && why="another account held port $PORT"
+      [[ ${lastf[2]} == closing ]] && why="port $PORT was being released while it recorded"
       local discard; discard="voxtype meeting recover --discard $([[ ${lastf[3]} == - ]] && echo '<id>' || echo "${lastf[3]}")"
       if [[ ${lastf[1]} == failed ]]; then bad "At ${lastf[0]} the meeting guard couldn't stop a Voxtype meeting ($why): journalctl --user -u $MEETING_SVC"; ready=1
       elif [[ ${lastf[1]} == halted ]] && ((!vox_up)); then
