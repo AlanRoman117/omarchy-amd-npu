@@ -76,7 +76,7 @@ Follow-up tests:
 - [ ] Does the daemon apply a changed `max_duration_secs` without a restart? (The card follows it live.)
 - [ ] A non-English `language` clip: does FastFlowLM honour `language`?
 - [ ] Re-run the checks on Voxtype 1.3.2 (the meeting code was read for 1.3.2; the rest of the round was 1.3.0).
-- [ ] One Voxtype restart per command (`disable` and `enable` restart it twice).
+- [x] One Voxtype restart per command (0.15.2: `voxtype_restart` defers, `voxtype_restart_flush` restarts once, after clearing the start limit).
 - [ ] Don't record our own endpoint as the "original" `[whisper]` (old installs hold `mode local` plus our endpoint).
 - [x] Retake the README screenshots in Jade Horse (done 2026-12-24; the two model shots stay Osaka Jade, still accurate).
 - [ ] Card meeting UI (the state file stays idle; use `meeting_state`): only if a user asks.

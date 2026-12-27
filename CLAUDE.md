@@ -230,6 +230,20 @@ because only NPU dictations are counted.
     the NPU, turning meetings off if they were switched back on) and `release`/`load --exclusive`
     (to its CPU model; the card's button click or `--yes` is the consent); everything else asks. Status prints an ok line while meetings are off. The
     enable Voxtype step is its own function (`enable_voxtype`) so the CLI tests run it with stand-ins.
+  - **One Voxtype restart per command; disable releases the port first (live 2026-12-27).** `disable`
+    restarted Voxtype three times in 160 ms (guard off, [whisper] restore, meetings restore), then the
+    socket's ExecStopPre met the newest daemon a few ms old: Voxtype 1.4 deletes its state file at
+    start and writes it at its first state change ("no state file"), and the restored config's mtime
+    fell in the same 10 ms tick as that daemon's start, so the "config changed since the daemon
+    started" test said `unknown`; failing closed, it killed an idle Voxtype. Then the burst (plus
+    `enable`'s restarts) hit `voxtype.service`'s start limit (5 in 10 s): `start-limit-hit`, dictation
+    down. Fixes: helpers call `voxtype_restart` (deferred) and every command calls
+    `voxtype_restart_flush` once (also on exit), which runs `reset-failed`, restarts, and prints a red
+    line with the fix if Voxtype isn't active after; `disable` now stops the server, guard units and
+    socket first (the hook sees the old daemon: idle = left alone, mid-dictation = stopped), then edits
+    and restarts once; in the guard, a missing state file in Voxtype's own runtime dir means idle
+    (every recording writes `recording` before capturing; a custom `state_file` path still counts as
+    unknown). Mid-dictation pointing here is still killed (tests).
   - **The guard is the backstop** for meetings turned back on by hand (a watcher: if it isn't
     running, status is red but nothing stops the meeting).
   - `evaluate()` kills whenever a meeting is starting or active and `[whisper]` points here (yes or
@@ -790,7 +804,7 @@ because only NPU dictations are counted.
     timeout restore as one group, and only if the file's `remote_endpoint` is still on our port (any loopback spelling: `OUR_ENDPOINT_RE`, 127.0.0.1, localhost or [::1] on port 52625, trailing slash allowed);
     otherwise it's left alone and the saved originals are dropped. Keys the user changed after enable
     (current is neither ours nor the original) are named; "ours" for mode is `local` when
-    `$VOX_EXCLUSIVE` exists. Not done yet: `disable`/`enable` restart Voxtype twice (one is enough),
+    `$VOX_EXCLUSIVE` exists. Since 0.15.2 each command restarts Voxtype once (`voxtype_restart_flush`). Not done yet:
     and our own endpoint can be recorded as the "original" (old installs hold `mode local` plus our
     endpoint). The card follows `voxtype config set` edits live; whether the daemon applies a new
     `max_duration_secs` without a restart is untested.
