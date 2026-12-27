@@ -142,6 +142,27 @@ wait_for_server() {
   return 1
 }
 
+# Voxtype reads its config only at start, so every edit needs a restart, but one per command is
+# enough: helpers call voxtype_restart (deferred), and each command calls voxtype_restart_flush once
+# at its end (also run on exit, so a command that dies after an edit still restarts Voxtype). Several
+# restarts in a row tripped voxtype.service's start limit (5 in 10 s; seen live 2026-12-27), so the
+# flush clears that first and then checks the daemon came up.
+VOX_RESTART=0
+voxtype_restart() { VOX_RESTART=1; }
+voxtype_restart_flush() {
+  (( VOX_RESTART )) || return 0
+  VOX_RESTART=0
+  systemctl --user cat voxtype.service >/dev/null 2>&1 || return 0  # no Voxtype service here
+  systemctl --user reset-failed voxtype.service >/dev/null 2>&1 || true
+  systemctl --user restart voxtype.service 2>/dev/null || true
+  local st; st=$(systemctl --user is-active voxtype.service 2>/dev/null || true)
+  case $st in
+    active | activating | reloading) return 0 ;;
+    *) bad "Voxtype didn't restart (voxtype.service ${st:-unknown}): run systemctl --user reset-failed voxtype.service && systemctl --user start voxtype" ;;
+  esac
+}
+trap 'voxtype_restart_flush' EXIT
+
 # Reads or edits [whisper] (or the section in VOX_SECTION) in Voxtype's config. Values are read with a TOML parser; edits keep
 # every other line as it is, go to the file a symlink points at (dotfile managers keep working),
 # and land through a temp file and an atomic rename.
@@ -543,7 +564,7 @@ voxtype_use() {
     voxtype_backup
     voxtype_cfg set mode=local -backend
   fi
-  systemctl --user restart voxtype.service 2>/dev/null || true
+  voxtype_restart
 }
 
 # Puts back the [whisper] values Voxtype had before amd-npu. Older versions didn't record them;
@@ -559,7 +580,7 @@ voxtype_restore() {
     local was_local=0
     [[ $(voxtype_backend) == local ]] && was_local=1
     voxtype_use local
-    (( VOX_ENGINE_RESTORED && was_local )) && { systemctl --user restart voxtype.service 2>/dev/null || true; }
+    (( VOX_ENGINE_RESTORED && was_local )) && voxtype_restart
     return 0
   fi
   voxtype_backup
@@ -600,7 +621,7 @@ voxtype_restore() {
   (( ${#changed[@]} )) && note "Your [whisper] edits since enable were replaced by your earlier values: ${changed[*]} (the edited file is in $VOX_STATE/config.toml.latest)"
   # Cleared, so a later enable records whatever the user has set by then.
   rm -f "$VOX_ORIGINAL" "$VOX_EXCLUSIVE"
-  systemctl --user restart voxtype.service 2>/dev/null || true
+  voxtype_restart
 }
 
 # NPU-only LLM: Voxtype moves to its CPU model only if it was on the NPU, and only then comes back.
@@ -629,7 +650,7 @@ voxtype_guard_on() {
   voxtype_backup
   new=$(guard_cmd); [[ -n $cur ]] && new="$new; $cur"
   VOX_SECTION=output voxtype_cfg set pre_recording_command="$new"
-  systemctl --user restart voxtype.service 2>/dev/null || true
+  voxtype_restart
 }
 voxtype_guard_off() {
   [[ -f $VOXTYPE_CONFIG ]] || return 0
@@ -639,7 +660,7 @@ voxtype_guard_off() {
   rest=${cur#"${BASH_REMATCH[0]}"}
   if [[ -n $rest ]]; then VOX_SECTION=output voxtype_cfg set pre_recording_command="$rest"
   else VOX_SECTION=output voxtype_cfg set -pre_recording_command; fi
-  systemctl --user restart voxtype.service 2>/dev/null || true
+  voxtype_restart
 }
 guard_installed() { [[ -f $VOXTYPE_CONFIG && $(VOX_SECTION=output voxtype_cfg get pre_recording_command) =~ $GUARD_RE ]]; }
 
@@ -1113,7 +1134,7 @@ enable_voxtype() {
       # Same setting under Voxtype 1.1's new name; drops the deprecation warning on every dictation.
       voxtype_backup
       voxtype_cfg set mode=remote -backend
-      systemctl --user restart voxtype.service 2>/dev/null || true
+      voxtype_restart
       ok "Renamed Voxtype's deprecated 'backend' setting to 'mode'"
     fi
     # Meetings on (or offered) while Voxtype is, or is about to be again, on the NPU: ask once.
@@ -1125,7 +1146,7 @@ enable_voxtype() {
           rc=0; voxtype_meetings_off || rc=$?
         fi
         if (( rc == 0 )) && ! meetings_on; then
-          systemctl --user restart voxtype.service 2>/dev/null || true
+          voxtype_restart
           ok_later "Voxtype's meetings turned off; Voxtype now refuses meeting starts (your values saved)"
         else
           # No, or the edit wasn't safe (gate M1, M2): Voxtype doesn't stay on (or go back to) the NPU.
@@ -1135,7 +1156,7 @@ enable_voxtype() {
         fi
       elif confirm "Stop Voxtype offering to turn meetings on?"; then
         local rc=0; voxtype_meetings_off || rc=$?
-        if (( rc == 0 )); then systemctl --user restart voxtype.service 2>/dev/null || true
+        if (( rc == 0 )); then voxtype_restart
         elif (( rc == 2 )); then note "Voxtype's offer to turn meetings on was left as it is (its config couldn't be edited safely)"; fi
       fi
     fi
@@ -1146,7 +1167,7 @@ enable_voxtype() {
         voxtype_engine_changes_text
         if confirm "Switch Voxtype's engine to Whisper so dictation uses the NPU?"; then
           voxtype_engine_use_whisper
-          systemctl --user restart voxtype.service 2>/dev/null || true
+          voxtype_restart
           ok_later "Voxtype's engine switched to Whisper; dictation transcribes on the NPU (previous engine saved)"
         else
           note "Voxtype's engine is $(voxtype_engine): dictation doesn't use the NPU. Run 'amd-npu enable' again to switch it."
@@ -1283,6 +1304,7 @@ cmd_enable() {
 
   enable_voxtype
 
+  voxtype_restart_flush  # once, for every Voxtype edit above
   refresh_widget
   echo
   echo "Done. Hold F9 (or Super+Ctrl+X) to dictate."
@@ -1697,6 +1719,7 @@ cmd_load() {
       voxtype_on_npu && notify "Dictation is back on the NPU" "$m now shares the NPU with Whisper."
     fi
   fi
+  voxtype_restart_flush  # one Voxtype restart for this command
   refresh_widget
   echo
   echo "API: $URL/v1 (model \"$m\")   Chat: amd-npu chat"
@@ -1739,6 +1762,7 @@ cmd_unload() {
       notify "Dictation is back on the NPU" "The local model was unloaded; Whisper has the NPU again."
     else note "$(not_on_npu_note)"; fi
   fi
+  voxtype_restart_flush  # one Voxtype restart for this command
   refresh_widget
 }
 
@@ -1784,19 +1808,24 @@ cmd_bench_llm() {
 cmd_disable() {
   npu_guard
   step "Disable the NPU server"
-  voxtype_guard_off
-  voxtype_restore
-  # Voxtype reads its config only at start: a meetings change needs a restart of its own.
-  voxtype_meetings_restore
-  (( VOX_MEETING_RESTORED )) && { systemctl --user restart voxtype.service 2>/dev/null || true; }
-  if (( VOX_WHISPER_LEFT )); then ok "Voxtype's [whisper] left as you set it; the dictation guard removed"
-  else ok "Voxtype's own settings restored"; fi
+  # The port goes first, while the running Voxtype still has its old config (live 2026-12-27): the
+  # socket's stop hook then sees that daemon as it is, idle (left alone) or mid-dictation (stopped
+  # before the port is released). Editing the config and restarting Voxtype first let the hook meet a
+  # daemon a few ms old, with no state file yet and a config written in the same clock tick ("unknown"),
+  # which it killed. Between here and the restart below a new dictation finds the port free and the
+  # dictation guard cancels it; meetings were already off.
   systemctl --user disable --now "$UNIT" >/dev/null 2>&1 || true
-  # Voxtype no longer sends audio to the port, so it can be let go, and nothing is left to guard.
   systemctl --user disable --now "$MEETING_PATH" "$MEETING_SVC" >/dev/null 2>&1 || true
   systemctl --user disable --now "$PROXY_SOCKET" "$PROXY_UNIT" >/dev/null 2>&1 || true
   rm -f "$RELEASED"
-  ok "$UNIT stopped; the NPU is free"
+  ok "$UNIT stopped; the NPU and port $PORT are free"
+  voxtype_guard_off
+  voxtype_restore
+  voxtype_meetings_restore
+  (( VOX_MEETING_RESTORED )) && voxtype_restart
+  if (( VOX_WHISPER_LEFT )); then ok "Voxtype's [whisper] left as you set it; the dictation guard removed"
+  else ok "Voxtype's own settings restored"; fi
+  voxtype_restart_flush  # once, for all of the edits above
   refresh_widget
 }
 
@@ -1821,6 +1850,7 @@ cmd_release() {
 ' ' ')
   [[ -n ${others// /} ]] && note "Still holding the NPU: $(holders_text "${others% }")"
   notify "NPU released" "The NPU and its memory are free. Turn it back on from the bar card or with 'amd-npu resume'."
+  voxtype_restart_flush  # one Voxtype restart for this command
   refresh_widget
 }
 
@@ -1837,6 +1867,7 @@ cmd_resume() {
     if voxtype_on_npu; then ok "Dictation back on the NPU"; else note "$(not_on_npu_note)"; fi
   fi
   voxtype_on_npu && notify "NPU back on" "Dictation is on the NPU again."
+  voxtype_restart_flush  # one Voxtype restart for this command
   refresh_widget
 }
 

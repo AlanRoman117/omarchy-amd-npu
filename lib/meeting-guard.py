@@ -438,12 +438,17 @@ def dictation_state():
         return "unknown", "state_file unreadable"
     if sf.strip().lower() in ("disabled", "none", "off", "false"):
         return "unknown", "state_file disabled"
-    path = os.path.join(voxtype_dir(), "state") if sf.strip().lower() == "auto" else sf
+    auto = sf.strip().lower() == "auto"
+    path = os.path.join(voxtype_dir(), "state") if auto else sf
     try:
         raw = read_small(path)[1]
         word = raw.decode("utf-8").split("\n", 1)[0].strip().lower()
     except FileNotFoundError:
-        return "unknown", "no state file"
+        # Voxtype 1.4 deletes the state file at start and writes it at its first state change, and
+        # every recording writes "recording" before capturing, so a daemon with no file in its own
+        # runtime dir isn't dictating: it has just started (seen live 2026-12-27, when this killed a
+        # Voxtype restarted a few ms earlier). A custom path may simply be unwritable: unknown.
+        return ("idle", "no state file yet") if auto else ("unknown", "no state file")
     except (OSError, UnicodeDecodeError):
         return "unknown", "unreadable"
     if word == "idle":

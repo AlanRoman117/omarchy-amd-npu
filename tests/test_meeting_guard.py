@@ -1153,13 +1153,15 @@ class SocketStop(Env, unittest.TestCase):
         self.assertIsNone(stub.poll())
 
     def test_unknown_dictation_state_counts_as_busy(self):
-        for setup in ("missing", "disabled", "garbage"):
+        for setup in ("custom path missing", "disabled", "garbage"):
             with self.subTest(setup):
                 stub = self.start_stub()
                 if os.path.exists(self.dictation):
                     os.unlink(self.dictation)
                 if setup == "disabled":
                     self.write_config(OURS, extra='state_file = "disabled"\n')
+                elif setup == "custom path missing":
+                    self.write_config(OURS, extra=f'state_file = "{self.tmp}/nowhere/state"\n')
                 else:
                     self.write_config(OURS)
                 if setup == "garbage":
@@ -1167,6 +1169,35 @@ class SocketStop(Env, unittest.TestCase):
                         f.write(b"\xff\xfe")
                 self.run_mode()
                 self.assertEqual(stub.wait(timeout=2), -9)
+
+    def test_a_daemon_without_its_state_file_yet_is_idle(self):
+        """Live 2026-12-27: disable restarted Voxtype, then the socket stop met a daemon a few ms old
+        (1.4 deletes the state file at start) and killed it. No file in the runtime dir = not dictating."""
+        stub = self.start_stub()
+        if os.path.exists(self.dictation):
+            os.unlink(self.dictation)
+        self.run_mode()
+        time.sleep(0.1)
+        self.assertIsNone(stub.poll())
+
+    def test_disable_order_config_local_fresh_daemon(self):
+        """The disable case itself: config already local, written in the same instant the daemon
+        started (points-here "unknown"), no state file: not killed."""
+        self.write_config('mode = "local"')
+        stub = self.start_stub()  # started right after the write: the start-time test can't order them
+        os.utime(os.path.join(self.cfg_home, "voxtype", "config.toml"))
+        if os.path.exists(self.dictation):
+            os.unlink(self.dictation)
+        self.run_mode()
+        time.sleep(0.1)
+        self.assertIsNone(stub.poll())
+
+    def test_mid_dictation_pointing_here_is_still_killed(self):
+        stub = self.start_stub()
+        with open(self.dictation, "w") as f:
+            f.write("recording")
+        self.run_mode()
+        self.assertEqual(stub.wait(timeout=2), -9)
 
     def test_custom_state_file_path(self):
         path = os.path.join(self.tmp, "my-state")

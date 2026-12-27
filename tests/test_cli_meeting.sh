@@ -304,7 +304,40 @@ reset_state; local_config "enabled = true"; printf 'y\ny\n' | fn enable_voxtype 
 sed -i 's/^enabled = false/enabled = true/' "$VC"   # the user turned meetings back on by hand
 out=$(fn voxtype_meetings_restore)
 check "changed by the user: left alone and said so" bash -c 'grep -q "\[meeting\] enabled=true: left as you set it" <<<"$1" && [ "$2" = True ]' _ "$out" "$(mget enabled)"
-check "disable restores meetings and restarts Voxtype" bash -c 'sed -n "/^cmd_disable() {/,/^}/p" "$1" | grep -q "voxtype_meetings_restore" && sed -n "/^cmd_disable() {/,/^}/p" "$1" | grep -q "VOX_MEETING_RESTORED )) && { systemctl --user restart voxtype.service"' _ "$CLI"
+check "disable restores meetings (and restarts Voxtype once, below)" bash -c 'sed -n "/^cmd_disable() {/,/^}/p" "$1" | grep -q "voxtype_meetings_restore"' _ "$CLI"
+
+echo "Blockers A and B: one Voxtype restart per command"
+restarts() { grep -c "systemctl --user restart voxtype.service" "$FAKE_LOG"; }
+check "only one place restarts Voxtype (voxtype_restart_flush)" [ "$(grep -c 'systemctl --user restart voxtype.service' "$CLI")" = 1 ]
+reset_state; local_config "enabled = true"; : >"$FAKE_LOG"
+printf 'y\ny\n' | fn enable_voxtype >/dev/null
+check "enable_voxtype, fresh, meetings on: engine, meetings, [whisper] and guard edits, one restart" [ "$(restarts)" = 1 ]
+check "  start limit cleared first" bash -c 'r=$(grep -n "reset-failed voxtype.service" "$1" | head -1 | cut -d: -f1); x=$(grep -n "restart voxtype.service" "$1" | head -1 | cut -d: -f1); [ -n "$r" ] && [ "$r" -lt "$x" ]' _ "$FAKE_LOG"
+reset_state; config "" "enabled = true"; : >"$FAKE_LOG"
+printf 'y\n' | fn enable_voxtype >/dev/null
+check "enable_voxtype, on the NPU, meetings on: one restart" [ "$(restarts)" = 1 ]
+reset_state; config "" "enabled = true"; : >"$FAKE_LOG"
+printf 'n\n' | fn enable_voxtype >/dev/null
+check "enable_voxtype, on the NPU, no: one restart (to its CPU model)" [ "$(restarts)" = 1 ]
+reset_state; config "" "enabled = false"; mget offer_enable >/dev/null
+VOX_SECTION=meeting fn voxtype_cfg set offer_enable:=false >/dev/null; : >"$FAKE_LOG"
+fn enable_voxtype </dev/null >/dev/null
+check "enable_voxtype with nothing to change: no restart" [ "$(restarts)" = 0 ]
+reset_state; config "" "enabled = false"; : >"$FAKE_LOG"
+fn voxtype_exclusive_on >/dev/null
+check "release / load --exclusive (to the CPU model): one restart" [ "$(restarts)" = 1 ]
+: >"$FAKE_LOG"; fn voxtype_exclusive_off >/dev/null
+check "resume / unload (back to the NPU): one restart" [ "$(restarts)" = 1 ]
+for c in cmd_release cmd_resume cmd_load cmd_unload cmd_disable; do
+  check "$c flushes the restart before refreshing the card" bash -c 'sed -n "/^$2() {/,/^}/p" "$1" | grep -q "voxtype_restart_flush"' _ "$CLI" "$c"
+done
+install_all; config "" "enabled = false"; printf 'y\n' | fn enable_voxtype >/dev/null; : >"$FAKE_LOG"
+"$CLI" disable </dev/null >"$T/disable2.out" 2>&1
+check "disable: one Voxtype restart for the guard, [whisper] and meetings edits" [ "$(restarts)" = 1 ]
+check "disable: the socket goes before Voxtype is restarted (its stop hook sees the old daemon)" bash -c 's=$(grep -n "disable --now amd-npu-proxy.socket" "$1" | cut -d: -f1); r=$(grep -n "restart voxtype.service" "$1" | cut -d: -f1); [ -n "$s" ] && [ -n "$r" ] && [ "$s" -lt "$r" ]' _ "$FAKE_LOG"
+reset_state; config "" "enabled = false"; : >"$FAKE_LOG"
+out=$(FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=failed" fn voxtype_use local)
+check "a restart that doesn't come up (start limit) is red, with the fix" grep -q "Voxtype didn't restart (voxtype.service failed): run systemctl --user reset-failed voxtype.service && systemctl --user start voxtype" <<<"$out"
 reset_state; config "" "enabled = false"
 
 echo "meeting_guard_on (enable)"
