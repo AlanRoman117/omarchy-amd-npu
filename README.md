@@ -309,13 +309,18 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
   reused process ID is never hit) and to `voxtype.service`'s processes, and may stop
   `voxtype.service` after a repeat. Nothing else is ever signalled.
 - **Only when it matters:** a Voxtype meeting is starting (or running) while port 52625 isn't held by
-  your account, so the audio could reach another account. It kills rather than stops because every
-  graceful stop in Voxtype sends the buffered audio first.
+  your account, so the audio could reach another account; or `amd-npu-proxy.socket` is about to let
+  the port go (stopped, disabled, removed, or failed) while Voxtype is in a meeting or a dictation.
+  It kills rather than stops because every graceful stop in Voxtype sends the buffered audio first.
+  After a kill it deletes Voxtype 1.4's meeting spool (`$XDG_RUNTIME_DIR/voxtype/meeting-spool/`,
+  audio not yet transcribed), because a restarted Voxtype would send that audio first.
 - **Sandboxed:** the guard's service has no network (local sockets only), a read-only system and home,
-  and one writable folder of its own; `systemd-analyze --user security amd-npu-meeting-guard` rates it 1.3.
+  and can write only its own folder and Voxtype's runtime folder (for the spool); `systemd-analyze --user security amd-npu-meeting-guard` rates it 1.3.
 - **To turn it off:** `amd-npu disable` (or `remove`) takes both guards away.
 - **The terminal chat** (`amd-npu chat`) only speaks plain `http://` to `127.0.0.1:52625` over a direct
-  socket, so proxy settings in your environment never apply to it.
+  socket, so proxy settings in your environment never apply to it. For every message it checks that
+  the server end of its own connection belongs to your account before it sends anything, so if the
+  port changes hands while the chat is open, it says so and sends nothing.
 
 ## Good to know
 
@@ -407,8 +412,10 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
   - **Don't press Finish** on Voxtype's "A meeting didn't finish" notice after the guard stopped a
     meeting, until `amd-npu doctor` is green: it would send any audio Voxtype kept to whoever holds the
     port. Discard it with `voxtype meeting recover --discard <id>` instead.
-  - **What the meeting guard can't cover.** If the port is lost in the middle of a meeting, up to one
-    chunk (30 seconds by default) can go out before anything notices. A meeting that takes longer to
+  - **The port can't change hands under a recording.** Only `amd-npu-proxy.socket` stopping frees it
+    (a stop, `amd-npu disable` or `remove`, a failure, or logging out), and before it lets go the
+    meeting guard stops Voxtype if a meeting or a dictation is running (0.15.1).
+  - **What the meeting guard can't cover.** A meeting that takes longer to
     start than one chunk (very short chunks plus a slow speaker-detection model) could send its first
     chunk before the check. File commands (`voxtype meeting import`, `retranscribe`,
     `recover --finish`, `voxtype transcribe <file>`) have no hook at all. And with Voxtype's
