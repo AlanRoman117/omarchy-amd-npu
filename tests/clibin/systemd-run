@@ -1,0 +1,6 @@
+#!/bin/sh
+# Test stand-in: never starts a real transient unit (enable's `flm validate` would open the NPU).
+# FAKE_SYSTEMD_RUN=ok prints what a passing `flm validate` prints.
+[ -n "$FAKE_LOG" ] && printf 'systemd-run %s\n' "$*" >>"$FAKE_LOG"
+[ "$FAKE_SYSTEMD_RUN" = ok ] && printf 'Memlock Limit: infinity\nNPU FW Version: 1.1.2.65\n'
+exit 0
