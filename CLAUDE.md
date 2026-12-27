@@ -239,9 +239,11 @@ because only NPU dictations are counted.
     `enable`'s restarts) hit `voxtype.service`'s start limit (5 in 10 s): `start-limit-hit`, dictation
     down. Fixes: helpers call `voxtype_restart` (deferred) and every command calls
     `voxtype_restart_flush` once (also on exit), which runs `reset-failed`, restarts, and prints a red
-    line with the fix if Voxtype isn't active after; `disable` now stops the server, guard units and
-    socket first (the hook sees the old daemon: idle = left alone, mid-dictation = stopped), then edits
-    and restarts once; in the guard, a missing state file in Voxtype's own runtime dir means idle
+    line with the fix if Voxtype isn't active after; `disable` now stops the server and the socket
+    first (the hook sees the old daemon: idle = left alone, mid-dictation = stopped), then edits and
+    restarts once, and stops the meeting guard's units only after that restart (gate D1: a meeting
+    started by hand just before it stays watched); the flush's "is it up" check isn't a health check
+    (gate D2: `activating` passes; status reports a Voxtype that is down); in the guard, a missing state file in Voxtype's own runtime dir means idle
     (every recording writes `recording` before capturing; a custom `state_file` path still counts as
     unknown). Mid-dictation pointing here is still killed (tests).
   - **The guard is the backstop** for meetings turned back on by hand (a watcher: if it isn't

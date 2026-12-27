@@ -155,6 +155,8 @@ voxtype_restart_flush() {
   systemctl --user cat voxtype.service >/dev/null 2>&1 || return 0  # no Voxtype service here
   systemctl --user reset-failed voxtype.service >/dev/null 2>&1 || true
   systemctl --user restart voxtype.service 2>/dev/null || true
+  # Not a health check (gate D2): "activating" passes, since the daemon may still be starting; a
+  # Voxtype that goes down later is reported by 'amd-npu status' ("Voxtype isn't running").
   local st; st=$(systemctl --user is-active voxtype.service 2>/dev/null || true)
   case $st in
     active | activating | reloading) return 0 ;;
@@ -1813,9 +1815,9 @@ cmd_disable() {
   # before the port is released). Editing the config and restarting Voxtype first let the hook meet a
   # daemon a few ms old, with no state file yet and a config written in the same clock tick ("unknown"),
   # which it killed. Between here and the restart below a new dictation finds the port free and the
-  # dictation guard cancels it; meetings were already off.
+  # dictation guard cancels it; meetings were already off, and the meeting guard stays on until after
+  # the restart.
   systemctl --user disable --now "$UNIT" >/dev/null 2>&1 || true
-  systemctl --user disable --now "$MEETING_PATH" "$MEETING_SVC" >/dev/null 2>&1 || true
   systemctl --user disable --now "$PROXY_SOCKET" "$PROXY_UNIT" >/dev/null 2>&1 || true
   rm -f "$RELEASED"
   ok "$UNIT stopped; the NPU and port $PORT are free"
@@ -1826,6 +1828,9 @@ cmd_disable() {
   if (( VOX_WHISPER_LEFT )); then ok "Voxtype's [whisper] left as you set it; the dictation guard removed"
   else ok "Voxtype's own settings restored"; fi
   voxtype_restart_flush  # once, for all of the edits above
+  # The meeting guard goes last (gate D1): it still watches a meeting started by hand in the moment
+  # before the restart, whose SIGTERM would otherwise send its tail unseen.
+  systemctl --user disable --now "$MEETING_PATH" "$MEETING_SVC" >/dev/null 2>&1 || true
   refresh_widget
 }
 

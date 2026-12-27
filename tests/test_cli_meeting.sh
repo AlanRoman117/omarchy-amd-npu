@@ -335,6 +335,7 @@ install_all; config "" "enabled = false"; printf 'y\n' | fn enable_voxtype >/dev
 "$CLI" disable </dev/null >"$T/disable2.out" 2>&1
 check "disable: one Voxtype restart for the guard, [whisper] and meetings edits" [ "$(restarts)" = 1 ]
 check "disable: the socket goes before Voxtype is restarted (its stop hook sees the old daemon)" bash -c 's=$(grep -n "disable --now amd-npu-proxy.socket" "$1" | cut -d: -f1); r=$(grep -n "restart voxtype.service" "$1" | cut -d: -f1); [ -n "$s" ] && [ -n "$r" ] && [ "$s" -lt "$r" ]' _ "$FAKE_LOG"
+check "disable: the meeting guard goes only after the restart (gate D1)" bash -c 'r=$(grep -n "restart voxtype.service" "$1" | cut -d: -f1); m=$(grep -n "disable --now amd-npu-meeting-guard.path" "$1" | cut -d: -f1); [ -n "$m" ] && [ -n "$r" ] && [ "$r" -lt "$m" ]' _ "$FAKE_LOG"
 reset_state; config "" "enabled = false"; : >"$FAKE_LOG"
 out=$(FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=failed" fn voxtype_use local)
 check "a restart that doesn't come up (start limit) is red, with the fix" grep -q "Voxtype didn't restart (voxtype.service failed): run systemctl --user reset-failed voxtype.service && systemctl --user start voxtype" <<<"$out"
@@ -356,7 +357,7 @@ install_all; config "" "enabled = true"
 "$CLI" disable </dev/null >"$T/disable.out" 2>&1
 calls=$(cat "$FAKE_LOG")
 check "disable stops and disables both guard units" grep -qx "systemctl --user disable --now amd-npu-meeting-guard.path amd-npu-meeting-guard.service" <<<"$calls"
-check "before the socket goes" bash -c '[ "$(grep -n "meeting-guard.path" <<<"$1" | head -1 | cut -d: -f1)" -lt "$(grep -n "amd-npu-proxy.socket" <<<"$1" | head -1 | cut -d: -f1)" ]' _ "$calls"
+check "after the socket goes (0.15.2: the guard stays until Voxtype is restarted)" bash -c '[ "$(grep -n "meeting-guard.path" <<<"$1" | head -1 | cut -d: -f1)" -gt "$(grep -n "amd-npu-proxy.socket" <<<"$1" | head -1 | cut -d: -f1)" ]' _ "$calls"
 
 echo "remove"
 install_all; config "" "enabled = true"
