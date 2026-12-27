@@ -422,7 +422,9 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
   - **Releasing the port stops a recording first (0.15.1).** Only `amd-npu-proxy.socket` stopping
     frees the port (a stop, `amd-npu disable` or `remove`, a failure, or your session's service manager
     shutting down), and before it lets go the meeting guard stops Voxtype if a meeting or a dictation
-    is running. Not covered: a recording that starts in the last instant of the stop (caught tens of
+    is running. After a meeting is cut off this way, Voxtype stays stopped (so it can't carry the
+    meeting on without the port) until you run `systemctl --user start voxtype` once
+    `amd-npu enable` has the port back; after a dictation it just restarts. Not covered: a recording that starts in the last instant of the stop (caught tens of
     milliseconds after the port is free), the service manager being killed outright (then no hook runs,
     and Voxtype dies with it), and a missing or broken guard script.
   - **What the meeting guard can't cover.** A meeting that takes longer to

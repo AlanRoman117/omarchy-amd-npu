@@ -91,6 +91,15 @@ Follow-up tests:
 - [ ] Live check of the socket-stop kill and the spool removal on 1.4.1 with the owner (stop the socket mid-meeting).
 
 ## Upstream (Voxtype), 1.4 drafts for the owner to post
+- [ ] **Crash resume fails with a remote model** (1.4.1, seen 2026-12-26): "Could not carry on meeting <id>:
+      Configuration error: Unknown model 'whisper-v3:turbo'". `resume_crashed_meeting` passes the
+      recorded model through `MeetingStartOptions`, and a remote model name is then validated as a
+      local one.
+- [ ] **After that failure the meeting stays "in progress"**: `meeting_state` still reads `recording <id>`,
+      `meeting start` says "A meeting is already in progress", `meeting stop` does nothing and `meeting
+      status` says recording, until the daemon restarts.
+- [ ] **GTCRN is downloaded again** on the first 1.4.1 meeting start (it was there from 1.3), about 9 s
+      before the meeting really starts.
 - [ ] **A killed meeting is resumed with its spooled audio sent first.** A pre-resume hook (or honouring
       `pre_meeting_command`, see below) would let a guard refuse; today our guard deletes the spool.
 

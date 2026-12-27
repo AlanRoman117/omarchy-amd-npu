@@ -316,6 +316,18 @@ because only NPU dictations are counted.
     starts after ExecStopPre read the state, and whose start check still saw our port, is only caught
     by ExecStopPost, ~30-50 ms after the release; the user manager killed outright (no hook runs, its
     services die with it); a missing or failing guard script (the `-` prefix never blocks the stop).
+    **A meeting cut off by the release halts Voxtype** (live 2026-12-26): after the socket-stop kill
+    of a meeting, `voxtype.service` is stopped right away (the usual MainPID-0 and deadline checks),
+    stamped `halted`/`closing`, notice "Port 52625 was released mid-meeting; … left stopped so it
+    can't carry the meeting on". Why: a restart within 120 s carries the meeting on (1.4) while the
+    port is gone, only for the guard to kill it again, or (1.4.1 bug) fails and leaves the meeting stuck
+    "in progress"; dictation can't work without the port anyway. A dictation kill just restarts, and
+    dictation kills neither trigger nor count towards the 2-minute repeat rule (stamp field 6 = kind,
+    meeting or dictation; 0.15.0 stamps without it read as meeting). **Live bug fixed:** with no
+    daemon found, `systemctl kill` exits 0 for a unit waiting to restart, so the post-check counted a
+    kill that never happened and halted "after a repeat"; now, with no daemon found, only a non-zero
+    `MainPID` that then dies makes it a kill (`unit_main_pid()`). A stale `recording` state (1.4.1's
+    failed resume above) makes a later socket stop kill an idle Voxtype: fails closed, accepted.
     **Kill order (gate N1):** pidfd kill, wait for the process to go, remove the spool, then the slow
     `systemctl kill` of the cgroup, then remove the spool again (Voxtype 1.4 restarts after 1 s and
     reads the spool first). A "none" result (no daemon) with the port not ours removes it too.
