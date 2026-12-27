@@ -519,6 +519,13 @@ voxtype_use() {
   [[ -f $VOXTYPE_CONFIG ]] || return 0
   if [[ $1 == remote ]]; then
     voxtype_points_here && return 0
+    # Moving back restarts Voxtype, which would end a meeting running on its CPU model (gate L1 of
+    # 0.15.3): it stays there until the meeting ends; status says so while the NPU-only marker stays.
+    if meeting_in_progress; then
+      note "Voxtype stays on its CPU model while a meeting is in progress ($MEETING_WHY); run 'amd-npu enable' after it ends to move it back to the NPU"
+      notify "Voxtype stays on its CPU model for now" "A Voxtype meeting is in progress, so amd-npu didn't move Voxtype back to the NPU (that would restart it and end the meeting). Run 'amd-npu enable' after the meeting."
+      return 1
+    fi
     # Never point Voxtype at the NPU while its meetings are on (gate A1). enable asks first; the
     # automatic ways back (unload, resume, Share after NPU-only) turn them off and say so, which is
     # what the user agreed to at enable. The restart below makes the daemon read it.
@@ -1218,6 +1225,13 @@ voxtype_changes_text_whisper() {
 # "No" to the plan: nothing changes, except that a Voxtype on the NPU with meetings on goes to its
 # CPU model (gate M1 of 0.15.2: never left on the NPU with meetings on).
 enable_decline() {
+  # A meeting may have started while the question waited (gate M1 of 0.15.3): moving Voxtype now would
+  # restart it and end that meeting, so even this waits.
+  if meeting_in_progress; then
+    note "Nothing changed: a Voxtype meeting is in progress ($MEETING_WHY). Moving Voxtype to its CPU model waits until it ends; run 'amd-npu enable' again then."
+    refresh_widget
+    exit 1
+  fi
   if [[ -f $VOXTYPE_CONFIG ]] && voxtype_points_here && meetings_on; then
     voxtype_use local
     voxtype_restart_flush
@@ -1232,6 +1246,12 @@ enable_decline() {
 # enable's Voxtype step, after the consent: no questions here (enable_plan showed it all).
 enable_voxtype() {
   step "Voxtype"
+  # A meeting that started while the services were updated: Voxtype and the meeting guard wait.
+  if meeting_in_progress; then
+    bad "A Voxtype meeting started while amd-npu was updating its services ($MEETING_WHY): Voxtype's settings and the meeting guard were left as they were. Run 'amd-npu enable' again after the meeting."
+    refresh_widget
+    exit 3
+  fi
   if [[ ! -f $VOXTYPE_CONFIG ]]; then
     note "Voxtype isn't set up. Run 'omarchy voxtype install', then 'amd-npu enable' again."
     return 0
@@ -1261,11 +1281,15 @@ enable_voxtype() {
       voxtype_restart
       ok_later "Voxtype's engine switched to Whisper; dictation transcribes on the NPU (previous engine saved)"
     fi
-  elif voxtype_exclusive_off; then
-    if voxtype_on_npu; then ok_later "Dictation back on the NPU"; else note "$(not_on_npu_note)"; fi
+  elif [[ -f $VOX_EXCLUSIVE ]]; then
+    if voxtype_exclusive_off; then
+      if voxtype_on_npu; then ok_later "Dictation back on the NPU"; else note "$(not_on_npu_note)"; fi
+    else
+      return 0  # stays on its CPU model (a meeting started meanwhile, or the edit failed): said above
+    fi
   else
     voxtype_engine_use_whisper
-    voxtype_use remote
+    voxtype_use remote || return 0  # a meeting started meanwhile: said above
     if voxtype_on_npu; then ok_later "Dictation now transcribes on the NPU (previous values saved)"
     else note "Voxtype's engine is $(voxtype_engine): dictation doesn't use the NPU"; fi
   fi
@@ -1515,6 +1539,9 @@ cmd_status() {
       else note "Voxtype uses another remote server ($(voxtype_cfg get remote_endpoint))"; ((vox_up)) || vox_down; ready=1; fi ;;
     -) note "Voxtype not set up" ;;
     *) if ((vox_up)); then note "Voxtype dictates on its CPU model"; else vox_down; fi; [[ $(mode) == exclusive ]] || ready=1
+       # Unload/resume/Share couldn't move it back (a meeting was running, or the edit failed).
+       [[ -f $VOX_EXCLUSIVE && $(mode) != exclusive ]] &&
+         note "It's waiting to go back to the NPU (a meeting was in progress, or its meetings couldn't be turned off): run 'amd-npu enable'"
        # enable leaves it here while Voxtype's meetings are on (gate M1).
        [[ $(VOX_SECTION=meeting voxtype_cfg get enabled) == true && ${VOX_CACHE[whisper.remote_endpoint]-} =~ $OUR_ENDPOINT_RE ]] &&
          note "It stays on its CPU model while Voxtype's meetings are on (they aren't supported with the NPU): turn them off, then run 'amd-npu enable'" ;;

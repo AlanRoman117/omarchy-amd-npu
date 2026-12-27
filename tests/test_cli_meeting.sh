@@ -387,6 +387,32 @@ check "  so the update stays pending (install_stale)" [ "$(json | jq -r .stale)"
 check "  nothing to install from the plan either: the check comes first in enable" bash -c 'f=$(sed -n "/^cmd_enable() {/,/^}/p" "$1"); d=$(grep -n "enable_defer_if_meeting" <<<"$f" | head -1 | cut -d: -f1); c=$(grep -n "cmd_check" <<<"$f" | head -1 | cut -d: -f1); [ "$d" -lt "$c" ]' _ "$CLI"
 stop_daemon; clear_vd; install_all
 
+echo "0.15.3 gate M1: 'no' with a meeting that started while the question waited"
+reset_state; config "" "enabled = true"; start_daemon; clear_vd; printf 'recording\nabc' >"$VD/meeting_state"
+before=$(sha256sum <"$VC"); : >"$FAKE_LOG"
+out=$(fn enable_decline; echo "rc=$?")
+check "no, meeting running: nothing changed, the move waits" bash -c 'grep -q "Nothing changed: a Voxtype meeting is in progress" <<<"$1" && grep -q "waits until it ends" <<<"$1" && grep -q "rc=1" <<<"$1"' _ "$out"
+check "  config untouched, still on the NPU" bash -c '[ "$(sha256sum <"$1")" = "$2" ] && grep -q 52625 "$1"' _ "$VC" "$before"
+check "  no Voxtype restart" bash -c '! grep -q "restart voxtype.service" "$1"' _ "$FAKE_LOG"
+
+echo "0.15.3 gate L1: the automatic ways back to the NPU wait for a meeting"
+reset_state; local_config "enabled = false"; mkdir -p "$XDG_CONFIG_HOME/amd-npu/voxtype"; touch "$XDG_CONFIG_HOME/amd-npu/voxtype/exclusive"
+before=$(sha256sum <"$VC"); : >"$FAKE_LOG"
+out=$(fn voxtype_exclusive_off; echo "rc=$?")
+check "unload/resume with a meeting running: stays on its CPU model, rc 1" bash -c 'grep -q "Voxtype stays on its CPU model while a meeting is in progress" <<<"$1" && grep -q "rc=1" <<<"$1"' _ "$out"
+check "  config untouched, no restart" bash -c '[ "$(sha256sum <"$1")" = "$2" ] && ! grep -q "restart voxtype.service" "$3"' _ "$VC" "$before" "$FAKE_LOG"
+check "  the NPU-only marker stays (so a later enable moves it back)" [ -f "$XDG_CONFIG_HOME/amd-npu/voxtype/exclusive" ]
+check "  a desktop notification says so" grep -q "omarchy-notification-send Voxtype stays on its CPU model for now" "$FAKE_LOG"
+out=$(status_text)
+check "  status says it's waiting to go back" grep -q "It's waiting to go back to the NPU" <<<"$out"
+before=$(sha256sum <"$VC"); : >"$FAKE_LOG"
+out=$(fn enable_voxtype; echo "rc=$?")
+check "  enable's Voxtype step with a meeting that started meanwhile: changes nothing, rc 3" bash -c 'grep -q "A Voxtype meeting started while amd-npu was updating its services" <<<"$1" && grep -q "rc=3" <<<"$1" && [ "$(sha256sum <"$2")" = "$3" ] && ! grep -q "restart voxtype.service" "$4"' _ "$out" "$VC" "$before" "$FAKE_LOG"
+stop_daemon; clear_vd
+: >"$FAKE_LOG"; out=$(fn voxtype_exclusive_off; echo "rc=$?")
+check "after the meeting: moves back, marker gone" bash -c 'grep -q "rc=0" <<<"$1" && grep -q 52625 "$2" && [ ! -e "$3" ]' _ "$out" "$VC" "$XDG_CONFIG_HOME/amd-npu/voxtype/exclusive"
+install_all
+
 echo "0.15.3: the whole effect is shown before one question; the guard starts last"
 check "enable checks again after the question" bash -c '[ "$(sed -n "/^cmd_enable() {/,/^}/p" "$1" | grep -c "enable_defer_if_meeting")" = 2 ]' _ "$CLI"
 check "no install_unit, copy or guard before 'Apply these changes?'" bash -c 'f=$(sed -n "/^cmd_enable() {/,/^}/p" "$1"); q=$(grep -n "Apply these changes" <<<"$f" | cut -d: -f1); i=$(grep -nE "install_unit|cp \"|meeting_guard_on|enable_voxtype" <<<"$f" | head -1 | cut -d: -f1); [ "$q" -lt "$i" ]' _ "$CLI"
