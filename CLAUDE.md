@@ -215,7 +215,20 @@ because only NPU dictations are counted.
     meetings off but offered gets "Stop Voxtype offering…". The automatic ways back
     (`voxtype_use remote`: unload, resume, Share after NPU-only) turn meetings off and print a line,
     which is what the user agreed to at enable (refusing and leaving dictation on the CPU model
-    would be a surprise with nothing gained). Status prints an ok line while meetings are off. The
+    would be a surprise with nothing gained), and also send a desktop notification (gate L1: from
+    the card the terminal line isn't seen). **"No" takes Voxtype off the NPU (gate M1):** an install
+    already on it goes to its CPU model (`voxtype_use local`), status then says why.
+    **The editor verifies every write (gate M2):** `voxtype_cfg set` parses the new text and requires
+    it to equal the old config with exactly the wanted keys set and dropped, else it writes nothing
+    and exits non-zero. Its line editor can't see a table written as top-level dotted keys
+    (`meeting.enabled = true`), an inline table (`meeting = { … }`) or a quoted header (`["meeting"]`)
+    and would declare the table twice (a TOML syntax error, fatal to Voxtype). A failed switch-off
+    counts as "meetings still on" (`voxtype_meetings_off` returns 2; the value is read back):
+    enable leaves or puts Voxtype on its CPU model with `MEETINGS_EDIT_FAILED`, and
+    `voxtype_use remote` refuses (returns 1, the exclusive marker stays). **Paths that edit Voxtype's
+    config without a prompt:** `voxtype_use remote` (unload, resume, Share after NPU-only: back to
+    the NPU, turning meetings off if they were switched back on) and `release`/`load --exclusive`
+    (to its CPU model; the card's button click or `--yes` is the consent); everything else asks. Status prints an ok line while meetings are off. The
     enable Voxtype step is its own function (`enable_voxtype`) so the CLI tests run it with stand-ins.
   - **The guard is the backstop** for meetings turned back on by hand (a watcher: if it isn't
     running, status is red but nothing stops the meeting).
@@ -556,8 +569,9 @@ because only NPU dictations are counted.
   `wpctl status`), `voxtype record start`, check `pactl list source-outputs` shows Voxtype's stream
   on that source, `cancel`, then switch back.
 - **Security review, 2026-10-03 (0.8.0)** fixed everything it found:
-  - **Voxtype consent and restore:** `enable` prints the exact `[whisper]` changes and asks (`--yes`
-    from the card's switch, whose click is the consent). The original values go to
+  - **Voxtype consent and restore:** `enable` prints the exact `[whisper]` changes and asks. The card
+    opens `amd-npu enable` (Finish setup, Apply plugin update) in a terminal without `--yes`
+    (`openSetup`, Widget.qml), so the prompts show there too; `--yes` is for scripts. The original values go to
     `~/.config/amd-npu/voxtype/original-whisper.json` on the first change, and `disable`/`remove`
     restore them (removing keys that weren't there). Copies `config.toml.first`/`.latest` sit beside it.
     `voxtype_cfg` edits the symlink target through a temp file + `os.replace`, and accepts

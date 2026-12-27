@@ -442,8 +442,10 @@ so its audio could reach a listener that took the port after the meeting started
 
 - **The plugin turns Voxtype's meeting mode off, and won't point Voxtype at the NPU while it's on.**
   `amd-npu enable` asks first and shows the change: `[meeting] enabled = false` and
-  `offer_enable = false`, so Voxtype stops offering to turn meetings on. If you say no, Voxtype
-  isn't pointed at the NPU. When amd-npu moves Voxtype back to the NPU by itself (after an NPU-only
+  `offer_enable = false`, so Voxtype stops offering to turn meetings on. Answering no leaves Voxtype
+  on its CPU model (an install already on the NPU is moved to it). If your config writes `[meeting]`
+  in a form amd-npu can't edit safely (dotted keys, an inline table, a quoted header), it changes
+  nothing and Voxtype stays on its CPU model; turn meetings off in Voxtype's Settings panel. When amd-npu moves Voxtype back to the NPU by itself (after an NPU-only
   model, or `resume`), it turns meetings off again and says so. Voxtype's own daemon then refuses
   every live meeting start. `amd-npu disable` puts your settings back, unless you changed them
   since.
