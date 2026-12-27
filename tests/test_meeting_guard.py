@@ -475,8 +475,8 @@ class Actions(Env, unittest.TestCase):
         self.assertIn("Meeting stopped", calls)
         self.assertIn("voxtype meeting recover --discard 3f2a-11", calls)
         self.assertIn("Voxtype meetings aren't supported with the NPU plugin (it can't verify who receives meeting "
-                      "audio). The meeting was stopped before any audio was sent. Turn meetings off in Voxtype, or "
-                      "point meetings elsewhere.", calls)
+                      "audio). The meeting was stopped before its first chunk was due. Turn meetings off in Voxtype "
+                      "(or run 'amd-npu enable'), or switch Voxtype to its CPU model first (amd-npu release).", calls)
         self.assertIn("don't press Finish", calls)
         self.assertNotIn("systemctl --user stop", calls)  # a first kill never stops the service
         with open(self.stamp) as f:
@@ -518,7 +518,65 @@ class Actions(Env, unittest.TestCase):
                 self.assertEqual(stub.wait(timeout=2), -9)
                 os.unlink(os.path.join(self.vdir, "meeting_start"))
         self.assertIn("meeting_state starting 'meeting_start'", self.err.getvalue())
-        self.assertIn("The meeting was stopped before any audio was sent.", self.calls())
+        self.assertIn("The meeting was stopped before its first chunk was due.", self.calls())
+
+    def r1_setup(self, meeting_lines):
+        """A config with the given [meeting] lines, written before the stub daemon starts."""
+        with open(os.path.join(self.cfg_home, "voxtype", "config.toml"), "w") as f:
+            f.write("[whisper]\n" + OURS + "\n[meeting]\n" + meeting_lines)
+        time.sleep(0.02)
+        stub = self.start_stub()
+        open(os.path.join(self.vdir, "meeting_start"), "w").close()
+        self.guard.daemon_env = lambda pid: (None, True)
+        return stub
+
+    def test_r1_trigger_spared_when_the_daemon_refuses_meetings(self):
+        for lines in ("enabled = false\n", ""):  # false, or unset (Voxtype's default)
+            with self.subTest(lines=lines):
+                stub = self.r1_setup(lines)
+                self.run_main()
+                time.sleep(0.1)
+                self.assertIsNone(stub.poll())
+                self.assertIn("Voxtype refuses it itself", self.err.getvalue())
+                os.kill(stub.pid, 9)
+                stub.wait()
+                os.unlink(os.path.join(self.vdir, "meeting_start"))
+
+    def test_r1_any_doubt_still_kills(self):
+        cases = {
+            "enabled = true": lambda: None,
+            "config edited after the daemon started": lambda: os.utime(os.path.join(self.cfg_home, "voxtype", "config.toml")),
+            "daemon on another config": "args",
+            "daemon environment unknown": "env",
+            "a non-bool value": "bad",
+        }
+        for name, how in cases.items():
+            with self.subTest(name):
+                lines = "enabled = true\n" if name == "enabled = true" else ('enabled = "no"\n' if how == "bad" else "enabled = false\n")
+                if how == "args":
+                    with open(os.path.join(self.cfg_home, "voxtype", "config.toml"), "w") as f:
+                        f.write("[whisper]\n" + OURS + "\n[meeting]\n" + lines)
+                    time.sleep(0.02)
+                    stub = self.start_stub("-c", "/elsewhere.toml")
+                    open(os.path.join(self.vdir, "meeting_start"), "w").close()
+                    self.guard.daemon_env = lambda pid: (None, True)
+                else:
+                    stub = self.r1_setup(lines)
+                    if callable(how):
+                        time.sleep(0.02)
+                        how()
+                    if how == "env":
+                        self.guard.daemon_env = lambda pid: None
+                self.run_main()
+                self.assertEqual(stub.wait(timeout=2), -9)
+                os.unlink(os.path.join(self.vdir, "meeting_start"))
+
+    def test_r1_never_spares_a_recording_meeting(self):
+        stub = self.r1_setup("enabled = false\n")
+        os.unlink(os.path.join(self.vdir, "meeting_start"))
+        self.write_state(b"recording\nabc")  # it is recording: the daemon didn't refuse
+        self.run_main()
+        self.assertEqual(stub.wait(timeout=2), -9)
 
     def test_start_trigger_not_pointed_here_does_nothing(self):
         self.write_config('mode = "local"')

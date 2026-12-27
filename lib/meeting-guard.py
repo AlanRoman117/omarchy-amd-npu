@@ -389,9 +389,37 @@ def evaluate():
         d["kind"], d["word"] = "starting", START_TRIGGER
     d["owner"] = port_owner()  # reported only
     d["pids"], start_ns = find_daemon()
+    if d["kind"] == "starting" and daemon_refuses_meetings(d["pids"], start_ns):
+        d["refused"] = True  # gate R1: Voxtype's daemon refuses the start itself
+        return d
     d["points"] = points_here(d["pids"], start_ns)
     d["kill"] = d["points"] != "no"
     return d
+
+
+def daemon_refuses_meetings(pids, start_ns):
+    """True only if the running daemon surely has [meeting] enabled = false (or unset: Voxtype's
+    default), so it refuses a start trigger itself (src/daemon.rs check before start_meeting): the
+    config says so, is a plain bool, and hasn't changed since that daemon started, which reads its
+    config only then; the daemon reads this file (no -c, same XDG_CONFIG_HOME). Anything unsure is
+    False, and the guard kills (fails closed)."""
+    if len(pids) != 1 or start_ns is None:
+        return False
+    try:
+        st = os.stat(config_path())
+        with open(config_path(), "rb") as f:
+            meeting = tomllib.load(f).get("meeting", {})
+    except (OSError, ValueError):
+        return False
+    if not isinstance(meeting, dict) or meeting.get("enabled", False) is not False:
+        return False
+    if max(st.st_mtime_ns, st.st_ctime_ns) > start_ns:
+        return False
+    argv = proc_argv(pids[0])[1:]
+    if any(a in ("-c", "--config") or a.startswith("--config=") for a in argv):
+        return False
+    facts = daemon_env(pids[0])
+    return facts is not None and facts[1]
 
 
 def dictation_state():
@@ -783,9 +811,9 @@ def act(d):
                    f"turn them off in Voxtype.{finish}")
         return
     first = "Voxtype meetings aren't supported with the NPU plugin (it can't verify who receives meeting audio)."
-    stopped = ("The meeting was stopped before any audio was sent."
+    stopped = ("The meeting was stopped before its first chunk was due."
                if d["kind"] == "starting" or d["word"] == "recording" else "The meeting was stopped at once.")
-    fix = "Turn meetings off in Voxtype, or point meetings elsewhere."
+    fix = "Turn meetings off in Voxtype (or run 'amd-npu enable'), or switch Voxtype to its CPU model first (amd-npu release)."
     if result == "halted":
         notify("Voxtype stopped",
                f"{first} A meeting started again after Voxtype's restart and was stopped a second time, so "
@@ -830,7 +858,10 @@ def main(argv=None):
         if d["kill"]:
             act(d)
             return 0
-        if d["kind"] not in ("missing", "idle"):
+        if d.get("refused"):
+            log("meeting start requested, but Voxtype's [meeting] enabled is false and unchanged since the "
+                "daemon started, so Voxtype refuses it itself; nothing to do")
+        elif d["kind"] not in ("missing", "idle"):
             log(f"meeting {d['word'] or d['kind']!r}: port {PORT} is {d['owner']}, [whisper] sends here: "
                 f"{d['points'] or '-'}; nothing to do")
         if snapshot(path) == before:
