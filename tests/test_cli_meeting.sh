@@ -1,7 +1,7 @@
 #!/bin/bash
 # bin/amd-npu's meeting-guard wiring, in a sandbox: temp HOME, XDG_CONFIG_HOME and XDG_RUNTIME_DIR,
 # and stand-ins first in PATH (tests/fakebin: systemctl, notify-send; tests/clibin: curl, flm,
-# voxtype, bwrap, sudo, pacman, hyprctl, omarchy-shell). No real unit, port, server or Voxtype is
+# voxtype, bwrap, sudo, pacman, hyprctl, omarchy-shell, omarchy-notification-send). No real unit, port, server or Voxtype is
 # touched; the only real things read are /proc/net/tcp, ps and the journal (npu_health, last dictation).
 # Run: bash tests/test_cli_meeting.sh
 set -u
@@ -200,7 +200,7 @@ check "remove guards the rm" grep -q '\[\[ -n \$MEETING_STAMP_DIR \]\] && rm -rf
 
 echo "A1: Voxtype's own meeting switch"
 # Runs one bin/amd-npu function with the sandbox's stand-ins; stdin answers the prompts.
-fn() { local f=$1; shift; bash -c 'source <(sed "/^case \${1:-help} in/,\$d" "$1"); ROOT=$2; shift 2; "$@"' _ "$CLI" "$ROOT" "$f" "$@" 2>&1 | sed 's/\x1b\[[0-9;]*m//g'; }
+fn() { local f=$1; shift; ( set -o pipefail; bash -c 'source <(sed "/^case \${1:-help} in/,\$d" "$1"); ROOT=$2; shift 2; "$@"' _ "$CLI" "$ROOT" "$f" "$@" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' ); }
 VC=$XDG_CONFIG_HOME/voxtype/config.toml
 mget() { python3 -I -c 'import sys, tomllib; m = tomllib.load(open(sys.argv[1], "rb")).get("meeting", {}); print(m.get(sys.argv[2], "unset"))' "$VC" "$1"; }
 local_config() {  # Voxtype on its CPU model, not yet pointed here; $1 = [meeting] lines
@@ -235,8 +235,10 @@ check "enable, already on the NPU (upgrade), yes: meetings off" [ "$(mget enable
 check "and Voxtype restarted" grep -q "systemctl --user restart voxtype.service" "$FAKE_LOG"
 reset_state; config "" "enabled = true"
 out=$(printf 'n\n' | fn enable_voxtype)
-check "enable, already on the NPU, no: red, and the backstop named" grep -q "Voxtype points at the NPU with meetings on: only the meeting guard stops a meeting now" <<<"$out"
-check "the config is left as it was" [ "$(mget enabled)" = True ]
+check "enable, already on the NPU, no: Voxtype goes to its CPU model (gate M1)" bash -c 'grep -q "Voxtype stays on its CPU model while its meetings are on" <<<"$1" && grep -q "^mode = \"local\"" "$2"' _ "$out" "$VC"
+check "meetings left on, as answered" [ "$(mget enabled)" = True ]
+out=$(status_text)
+check "status says why it's on the CPU model" grep -q "It stays on its CPU model while Voxtype's meetings are on" <<<"$out"
 
 reset_state; config "" "enabled = false"
 out=$(printf 'y\n' | fn enable_voxtype)
@@ -255,6 +257,37 @@ check "voxtype_use remote never leaves meetings on" [ "$(mget enabled)" = False 
 reset_state; local_config "enabled = true"
 out=$(fn voxtype_use local)
 check "voxtype_use local leaves meetings alone" [ "$(mget enabled)" = True ]
+
+echo "M2: the editor never writes a config it can't verify"
+shape_config() {  # $1 = how [meeting] is written (top-level keys first, as TOML requires); CPU model
+  case $1 in
+    meeting.*|"meeting = "*) printf '%s\n\n[whisper]\nmode = "local"\nmodel = "base.en"\n' "$1" >"$VC" ;;
+    *) printf '[whisper]\nmode = "local"\nmodel = "base.en"\n\n%s\n' "$1" >"$VC" ;;
+  esac
+}
+for shape in 'meeting.enabled = true' 'meeting = { enabled = true }' $'["meeting"]\nenabled = true'; do
+  reset_state; shape_config "$shape"; before=$(sha256sum <"$VC")
+  out=$(fn voxtype_meetings_off; echo "rc=$?")
+  check "dotted/inline/quoted [meeting] ($(head -c 22 <<<"$shape" | tr '\n' ' ')): nothing written, rc 2" bash -c '[ "$(sha256sum <"$1")" = "$2" ] && grep -q "rc=2" <<<"$3" && grep -q "can.t be edited safely" <<<"$3"' _ "$VC" "$before" "$out"
+  check "  and still valid TOML" python3 -I -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' "$VC"
+  out=$(fn voxtype_use remote; echo "rc=$?")
+  check "  voxtype_use remote refuses and stays local" bash -c 'grep -q "rc=1" <<<"$1" && grep -q "stays on its CPU model" <<<"$1" && grep -q "^mode = \"local\"" "$2" && ! grep -q 52625 "$2"' _ "$out" "$VC"
+done
+for shape in "" "[meeting]" $'[meeting]\nenabled = true' $'[meeting.detect]\nauto = true' $'[meeting]\nenabled = true\n\n[meeting.detect]\nauto = true'; do
+  reset_state; shape_config "$shape"
+  out=$(fn voxtype_meetings_off; echo "rc=$?")
+  check "standard shape ($(tr '\n' ' ' <<<"${shape:-none}")): turned off" bash -c 'grep -q "rc=0" <<<"$1" && python3 -I -c "import sys, tomllib; m = tomllib.load(open(sys.argv[1], \"rb\"))[\"meeting\"]; assert m[\"enabled\"] is False and m[\"offer_enable\"] is False" "$2"' _ "$out" "$VC"
+done
+reset_state; shape_config 'meeting = { enabled = true }'
+out=$(printf 'y\ny\n' | fn enable_voxtype)
+check "enable, inline [meeting], yes: not pointed at the NPU, says why" bash -c 'grep -q "couldn.t be edited safely to turn its meetings off" <<<"$1" && ! grep -q 52625 "$2"' _ "$out" "$VC"
+reset_state; printf 'meeting = { enabled = true }\n\n[whisper]\nmode = "remote"\nremote_endpoint = "http://127.0.0.1:52625"\n' >"$VC"
+out=$(printf 'y\n' | fn enable_voxtype)
+check "enable, on the NPU with an inline [meeting], yes: goes to its CPU model" bash -c 'grep -q "couldn.t be edited safely" <<<"$1" && grep -q "^mode = \"local\"" "$2"' _ "$out" "$VC"
+check "other edits are verified too (a whisper edit on a sane file still works)" bash -c 'grep -q "^mode = \"local\"" "$1"' _ "$VC"
+reset_state; local_config "enabled = true"; : >"$FAKE_LOG"
+fn voxtype_use remote >/dev/null
+check "L1: the automatic switch-off is also a desktop notification" grep -q "omarchy-notification-send Voxtype meetings turned off" "$FAKE_LOG"
 
 echo "A1: disable puts the originals back"
 reset_state; local_config $'enabled = true\noffer_enable = true'; printf 'y\ny\n' | fn enable_voxtype >/dev/null

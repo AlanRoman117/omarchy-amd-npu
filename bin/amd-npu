@@ -236,9 +236,35 @@ if section == SECTION:
 if not found and want and not ROOT:  # top level never falls back to appending a [table]
     out += ["", f"[{SECTION}]"]
     flush()
+new = "\n".join(out) + "\n"
+# Check before writing (gate M2): the line editor can't see a table spelt as dotted keys
+# (meeting.enabled = true), an inline table (meeting = { ... }) or a quoted header (["meeting"]),
+# and would then declare the table twice, a syntax error Voxtype treats as fatal. So the new text
+# must parse, the wanted keys must hold the wanted values, the dropped ones must be gone, and
+# nothing else may change. Otherwise nothing is written.
+def table_of(cfg, create=False):
+    if ROOT:
+        return cfg
+    if create and SECTION not in cfg:
+        cfg[SECTION] = {}
+    return cfg.get(SECTION)
+try:
+    old_cfg, new_cfg = tomllib.loads(text), tomllib.loads(new)
+except tomllib.TOMLDecodeError as e:
+    sys.exit(f"amd-npu: Voxtype's config can't be edited safely ({e}); it was left unchanged")
+expected = old_cfg
+want_table = table_of(expected, create=bool(want))
+if not isinstance(want_table, dict):
+    sys.exit(f"amd-npu: Voxtype's [{SECTION or 'top level'}] isn't a plain table; the config was left unchanged")
+for k in drop:
+    want_table.pop(k, None)
+want_table.update(want)
+if new_cfg != expected:
+    sys.exit(f"amd-npu: Voxtype's config can't be edited safely here (its [{SECTION or 'top level'}] is "
+             "written in a form amd-npu's editor doesn't handle); it was left unchanged")
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".config.toml.")
 with os.fdopen(fd, "w") as f:
-    f.write("\n".join(out) + "\n")
+    f.write(new)
 os.chmod(tmp, os.stat(path).st_mode & 0o7777)
 os.replace(tmp, path)
 PY
@@ -394,17 +420,28 @@ meetings_changes_text() {
   echo "    Voxtype itself refuses every meeting start and stops offering to turn meetings on."
 }
 # Writes [meeting] enabled = false and offer_enable = false, saving the user's values first. The caller
-# restarts Voxtype (it reads its config only at start). Returns 1 if nothing changed.
+# restarts Voxtype (it reads its config only at start). Returns 0 when it turned them off (read back
+# from the file), 1 when both were already off, 2 when the file couldn't be edited safely (gate M2:
+# voxtype_cfg refuses an edit that wouldn't parse or would change anything else) and so meetings
+# may still be on.
 voxtype_meetings_off() {
   [[ -f $VOXTYPE_CONFIG ]] || return 1
   meetings_settings_off && return 1
+  local saved_now=0
   if [[ ! -f $VOX_ORIGINAL_MEETING ]]; then
     mkdir -p "$VOX_STATE"
-    VOX_SECTION=meeting voxtype_cfg dump-keys enabled offer_enable >"$VOX_ORIGINAL_MEETING"
+    VOX_SECTION=meeting voxtype_cfg dump-keys enabled offer_enable >"$VOX_ORIGINAL_MEETING" || { rm -f "$VOX_ORIGINAL_MEETING"; return 2; }
+    saved_now=1
   fi
   voxtype_backup
-  VOX_SECTION=meeting voxtype_cfg set enabled:=false offer_enable:=false
+  if ! VOX_SECTION=meeting voxtype_cfg set enabled:=false offer_enable:=false; then
+    (( saved_now )) && rm -f "$VOX_ORIGINAL_MEETING"  # nothing changed, so nothing to put back
+    return 2
+  fi
+  [[ $(VOX_SECTION=meeting voxtype_cfg get enabled) == false ]] || return 2
+  return 0
 }
+MEETINGS_EDIT_FAILED="Voxtype's config couldn't be edited safely to turn its meetings off (see the line above), so Voxtype stays on its CPU model. Set [meeting] enabled = false in Voxtype's Settings panel, then run 'amd-npu enable' again."
 # disable/remove: each saved value goes back only if the file still says false (what amd-npu wrote);
 # a key that wasn't there is removed again. If the user turned it back on since, it's left alone.
 # Sets VOX_MEETING_RESTORED=1 when it edited the file (the caller restarts Voxtype).
@@ -485,8 +522,15 @@ voxtype_use() {
     # automatic ways back (unload, resume, Share after NPU-only) turn them off and say so, which is
     # what the user agreed to at enable. The restart below makes the daemon read it.
     if meetings_on; then
-      voxtype_meetings_off
+      local rc=0; voxtype_meetings_off || rc=$?
+      if (( rc != 0 )) || meetings_on; then
+        bad "$MEETINGS_EDIT_FAILED"
+        notify "Voxtype stays on its CPU model" "Its meetings are on and amd-npu couldn't turn them off safely. Turn them off in Voxtype's Settings panel, then run 'amd-npu enable'."
+        return 1
+      fi
       note "Voxtype meetings were on: turned off, since they aren't supported while dictation uses the NPU ('amd-npu disable' puts them back)"
+      # From the card (unload, resume, Share) the terminal line isn't seen (gate L1).
+      notify "Voxtype meetings turned off" "Meetings aren't supported while dictation uses the NPU, so amd-npu turned them off as it moved Voxtype back to the NPU. 'amd-npu disable' puts them back."
     fi
     voxtype_save_original
     voxtype_backup
@@ -568,7 +612,7 @@ voxtype_exclusive_on() {
 
 voxtype_exclusive_off() {
   [[ -f $VOX_EXCLUSIVE ]] || return 1
-  voxtype_use remote
+  voxtype_use remote || return 1  # meetings couldn't be turned off: Voxtype stays on its CPU model
   rm -f "$VOX_EXCLUSIVE"
 }
 
@@ -1076,17 +1120,23 @@ enable_voxtype() {
     if { voxtype_points_here || [[ -f $VOX_EXCLUSIVE ]]; } && ! meetings_settings_off; then
       meetings_changes_text
       if meetings_on; then
+        local rc=1
         if confirm "Turn Voxtype's meetings off? (Otherwise Voxtype isn't put back on the NPU)"; then
-          voxtype_meetings_off && systemctl --user restart voxtype.service 2>/dev/null || true
+          rc=0; voxtype_meetings_off || rc=$?
+        fi
+        if (( rc == 0 )) && ! meetings_on; then
+          systemctl --user restart voxtype.service 2>/dev/null || true
           ok_later "Voxtype's meetings turned off; Voxtype now refuses meeting starts (your values saved)"
-        elif voxtype_points_here; then
-          bad "Voxtype points at the NPU with meetings on: only the meeting guard stops a meeting now, and status stays red. Run 'amd-npu enable' again to turn them off, or 'amd-npu disable'."
         else
-          bad "Voxtype stays on its CPU model while its meetings are on. Run 'amd-npu enable' again to turn them off."
+          # No, or the edit wasn't safe (gate M1, M2): Voxtype doesn't stay on (or go back to) the NPU.
+          (( rc == 2 )) && bad "$MEETINGS_EDIT_FAILED" || bad "Voxtype stays on its CPU model while its meetings are on. Run 'amd-npu enable' again to turn them off."
+          voxtype_points_here && voxtype_use local
           VOX_KEEP_LOCAL=1
         fi
       elif confirm "Stop Voxtype offering to turn meetings on?"; then
-        voxtype_meetings_off && systemctl --user restart voxtype.service 2>/dev/null || true
+        local rc=0; voxtype_meetings_off || rc=$?
+        if (( rc == 0 )); then systemctl --user restart voxtype.service 2>/dev/null || true
+        elif (( rc == 2 )); then note "Voxtype's offer to turn meetings on was left as it is (its config couldn't be edited safely)"; fi
       fi
     fi
     if voxtype_points_here; then
@@ -1102,8 +1152,8 @@ enable_voxtype() {
           note "Voxtype's engine is $(voxtype_engine): dictation doesn't use the NPU. Run 'amd-npu enable' again to switch it."
         fi
       fi
-    elif [[ -f $VOX_EXCLUSIVE ]] && (( VOX_KEEP_LOCAL )); then
-      :  # said no to turning meetings off: Voxtype stays on its CPU model (red line above)
+    elif (( VOX_KEEP_LOCAL )); then
+      :  # said no to turning meetings off (or it failed): Voxtype stays on its CPU model (red line above)
     elif voxtype_exclusive_off; then
       if voxtype_on_npu; then ok_later "Dictation back on the NPU"
       else note "$(not_on_npu_note)"; fi
@@ -1111,8 +1161,13 @@ enable_voxtype() {
       voxtype_changes_text
       if confirm "Point Voxtype at the NPU$(meetings_on && echo ", turning its meetings off")?"; then
         # The engine and meetings go first so voxtype_use's restart covers every edit.
+        local rc=0; voxtype_meetings_off || rc=$?
+        if (( rc == 2 )) || meetings_on; then
+          bad "$MEETINGS_EDIT_FAILED"
+          refresh_widget
+          return 0
+        fi
         voxtype_engine_use_whisper
-        voxtype_meetings_off || true
         voxtype_use remote
         voxtype_guard_on
         enable_stop_if_guard_dropped
@@ -1375,7 +1430,10 @@ cmd_status() {
         else note "$(not_on_npu_note)"; ((vox_up)) || vox_down; ready=1; fi
       else note "Voxtype uses another remote server ($(voxtype_cfg get remote_endpoint))"; ((vox_up)) || vox_down; ready=1; fi ;;
     -) note "Voxtype not set up" ;;
-    *) if ((vox_up)); then note "Voxtype dictates on its CPU model"; else vox_down; fi; [[ $(mode) == exclusive ]] || ready=1 ;;
+    *) if ((vox_up)); then note "Voxtype dictates on its CPU model"; else vox_down; fi; [[ $(mode) == exclusive ]] || ready=1
+       # enable leaves it here while Voxtype's meetings are on (gate M1).
+       [[ $(VOX_SECTION=meeting voxtype_cfg get enabled) == true && ${VOX_CACHE[whisper.remote_endpoint]-} =~ $OUR_ENDPOINT_RE ]] &&
+         note "It stays on its CPU model while Voxtype's meetings are on (they aren't supported with the NPU): turn them off, then run 'amd-npu enable'" ;;
   esac
   if voxtype_points_here; then
     meeting_facts
