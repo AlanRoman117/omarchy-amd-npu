@@ -476,9 +476,10 @@ class Actions(Env, unittest.TestCase):
         self.assertNotIn("systemctl --user stop", calls)  # a first kill never stops the service
         with open(self.stamp) as f:
             parts = f.read().split()
-        self.assertEqual(len(parts), 5)
+        self.assertEqual(len(parts), 6)
         self.assertTrue(parts[0].isdigit() and parts[4].isdigit())
         self.assertEqual(parts[1:4], ["stopped", "none", "3f2a-11"])
+        self.assertEqual(parts[5], "meeting")
 
     def test_other_account_wording(self):
         self.set_owner("other")
@@ -619,7 +620,9 @@ class Actions(Env, unittest.TestCase):
         self.assertIn("left by a stopped daemon", self.err.getvalue())
 
     def test_stale_finalizing_with_systemd_unit_active(self):
-        # No daemon found in /proc, but systemctl kill succeeded: voxtype.service was running.
+        # No daemon found in /proc, but systemd still has a main process: the cgroup kill counts.
+        with open("/proc/sys/kernel/pid_max") as f:
+            os.environ["FAKE_MAINPID"] = str(int(f.read()) + 1)  # never a live process
         self.write_state(b"finalizing\nabc")
         self.run_main()
         self.assertIn("Meeting recording stopped", self.calls())
@@ -903,6 +906,77 @@ class SpoolOrder(Env, unittest.TestCase):
         self.assertIn("systemctl kill sees spool: present", self.calls())
 
 
+class SocketStopOrder(Env, unittest.TestCase):
+    """Live 2026-12-26: ExecStopPre killed the meeting, then ExecStopPost found no daemon, but
+    `systemctl kill` exits 0 for a unit waiting to restart, so it counted a second kill and halted
+    with the wrong reason. Both orders, through main()."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_config(OURS)
+        self.set_owner("own")
+        with open(os.path.join(self.vdir, "state"), "w") as f:
+            f.write("idle")
+
+    def run_mode(self, mode):
+        with contextlib.redirect_stderr(self.err):
+            return self.guard.main([mode])
+
+    def fields(self):
+        with open(self.stamp) as f:
+            return f.read().split()
+
+    def test_pre_kills_then_post_finds_nothing(self):
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        self.run_mode("--socket-stop")
+        stub.wait(timeout=2)
+        first = self.fields()
+        self.assertEqual(first[1], "halted")  # mid-meeting release: left stopped, once
+        # the post-check: the state file still says recording, no daemon, unit waiting (MainPID 0)
+        self.run_mode("--socket-stopped")
+        self.assertEqual(self.fields(), first)  # nothing new stamped
+        log = self.err.getvalue()
+        self.assertNotIn("second kill", log)
+        self.assertIn("daemon pids none found: none", log)
+        self.assertIn("port 52625 was released (amd-npu-proxy.socket stopping)", log)
+        self.assertEqual(self.calls().count("notify-send"), 1)
+        self.assertEqual(self.calls().count("systemctl --user stop"), 1)
+
+    def test_post_alone_finds_a_daemon_started_during_the_stop(self):
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        self.run_mode("--socket-stopped")
+        self.assertEqual(stub.wait(timeout=2), -9)
+        self.assertEqual(self.fields()[1:3], ["halted", "closing"])
+        self.assertIn("port 52625 was released (amd-npu-proxy.socket stopping)", self.err.getvalue())
+
+    def test_unit_with_no_process_is_never_a_kill(self):
+        os.environ["FAKE_MAINPID"] = "0"  # what systemd says while the unit waits to restart
+        self.write_state(b"recording\nabc")
+        self.run_mode("--socket-stop")
+        self.assertFalse(os.path.exists(self.stamp))
+        self.assertNotIn("notify-send", self.calls())
+
+    def test_dictation_kill_then_meeting_kill_is_not_a_repeat(self):
+        stub = self.start_stub()
+        with open(os.path.join(self.vdir, "state"), "w") as f:
+            f.write("recording")
+        self.run_mode("--socket-stop")
+        stub.wait(timeout=2)
+        self.assertEqual(self.fields()[5], "dictation")
+        self.set_owner("none")
+        with open(os.path.join(self.vdir, "state"), "w") as f:
+            f.write("idle")
+        stub = self.start_stub()
+        self.write_state(b"recording\nxyz")
+        with contextlib.redirect_stderr(self.err):
+            self.guard.main([])
+        stub.wait(timeout=2)
+        self.assertEqual(self.fields()[1], "stopped")
+        self.assertNotIn("second kill", self.err.getvalue())
+
+
 class SocketStop(Env, unittest.TestCase):
     """HANCORE (0.15.1): amd-npu-proxy.socket's ExecStopPre=/ExecStopPost= stop Voxtype mid-meeting
     or mid-dictation, before the port can change hands. The port is still ours then: no port test."""
@@ -928,10 +1002,14 @@ class SocketStop(Env, unittest.TestCase):
         self.run_mode()
         self.assertEqual(stub.wait(timeout=2), -9)
         calls = self.calls()
-        self.assertIn("was being released (amd-npu-proxy.socket stopping) while Voxtype was in a meeting", calls)
+        # A meeting cut off by the release: Voxtype is left stopped so 1.4 can't carry it on
+        self.assertIn("systemctl --user stop amd-npu-meeting-guard-test-nonexistent.service", calls)
+        self.assertIn("Port 52625 was released mid-meeting; Voxtype was stopped first (nothing more was sent) and "
+                      "left stopped so it can't carry the meeting on", calls)
         self.assertIn("Don't press Finish", calls)
+        self.assertNotIn("second kill", self.err.getvalue())
         with open(self.stamp) as f:
-            self.assertEqual(f.read().split()[2], "closing")
+            self.assertEqual(f.read().split()[1:3] + [None], ["halted", "closing", None])
 
     def test_dictation_busy_is_killed(self):
         for word in ("recording", "transcribing", "streaming", "something-new"):
@@ -940,7 +1018,14 @@ class SocketStop(Env, unittest.TestCase):
                 self.write_dictation(word)
                 self.run_mode()
                 self.assertEqual(stub.wait(timeout=2), -9)
-        self.assertIn("while Voxtype was in a dictation", self.calls())
+        calls = self.calls()
+        self.assertEqual(calls.count("Dictation stopped"), 1)  # one notice a minute
+        self.assertEqual(calls.count("systemctl --user kill"), 4)  # but killed every time, never halted
+        self.assertNotIn("systemctl --user stop", calls)
+        self.assertNotIn("recover --discard", calls)
+        self.assertIn("dictation state 'something-new'", self.err.getvalue())
+        with open(self.stamp) as f:
+            self.assertEqual(f.read().split()[5], "dictation")
 
     def test_idle_is_left_alone(self):
         stub = self.start_stub()
