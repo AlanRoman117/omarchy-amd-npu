@@ -113,7 +113,8 @@ installs the meeting guard; `enable` explains it.
 `enable` first shows everything it will change (services, the meeting guard, each Voxtype setting)
 and asks once; nothing changes before you answer. **While a Voxtype meeting is in progress it changes
 nothing at all** (no service, guard or setting) and asks you to run it again after the meeting; the
-card keeps showing **Apply plugin update** until then.
+card keeps showing **Apply plugin update** until then. Unload, resume and Share also leave Voxtype on
+its CPU model while a meeting runs (moving it would restart it); run `amd-npu enable` after.
 
 ## Local models
 

@@ -219,6 +219,13 @@ because only NPU dictations are counted.
      `meeting_guard_on` installs its own units and script and starts the path unit, last. The script is
      copied only there: an older guard's running path unit would otherwise run the new file at once.
      A daemon-reload with a changed socket file doesn't restart the socket (tested in 0.15.1).
+  **Gate M1/L1 of 0.15.3:** `enable_decline` checks for a meeting first (one may have started while
+  the question waited; moving Voxtype to its CPU model would restart it and end the meeting): with one,
+  nothing changes. `enable_voxtype` checks again (after the server restart) and exits 3 without
+  touching Voxtype or starting the guard. `voxtype_use remote` (unload, resume, Share from the card)
+  leaves Voxtype on its CPU model while a meeting runs, notifies, and returns 1, so
+  `voxtype_exclusive_off` keeps the NPU-only marker; status then says it's waiting to go back, and the
+  next `enable` moves it.
   The single question replaces the old per-item questions (engine, point at the NPU, meetings, the
   dictation guard): it's all or nothing now. Tests run a full `enable` with stand-ins
   (`systemd-run`, `pacman`, `flm`, `curl`) where `amd-npu check` passes.
