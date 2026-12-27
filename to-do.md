@@ -86,7 +86,7 @@ Follow-up tests:
 
 ## Voxtype 1.4.1 (2026-12-26)
 - [ ] `whisper.remote_audio_format = "opus"`: does FastFlowLM decode Ogg Opus uploads? If not, doctor should say so.
-- [ ] `[api]` (local STT API on 127.0.0.1:8573) relays callers' audio to 52625 with no hook in remote mode: doctor note if it's on?
+- [ ] Doctor warning when Voxtype's `[api] enabled = true` while Voxtype sends here: the local STT API on 127.0.0.1:8573 relays callers' audio to 52625 with no recipient check.
 - [ ] `remote_provider` presets with our endpoint send the provider's API key to 52625: doctor note?
 - [ ] Live check of the socket-stop kill and the spool removal on 1.4.1 with the owner (stop the socket mid-meeting).
 

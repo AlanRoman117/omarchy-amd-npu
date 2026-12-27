@@ -311,7 +311,19 @@ because only NPU dictations are counted.
     socket stops: `disable`/`remove` (Voxtype was already restarted off our port by `voxtype_restore`,
     so nothing to kill), `systemctl --user stop`, a failure, user-manager shutdown; `enable`/update never
     restarts it (keep that). This closes the old residual (1) "port lost mid-meeting" and the older
-    mid-dictation gap; the 0.5 s recheck isn't needed. What could still move traffic without a socket
+    mid-dictation gap for every orderly release (Voxtype has no per-request hook, so it isn't a
+    per-request check); the 0.5 s recheck isn't needed. **Not covered (gate N2, N3):** a recording that
+    starts after ExecStopPre read the state, and whose start check still saw our port, is only caught
+    by ExecStopPost, ~30-50 ms after the release; the user manager killed outright (no hook runs, its
+    services die with it); a missing or failing guard script (the `-` prefix never blocks the stop).
+    **Kill order (gate N1):** pidfd kill, wait for the process to go, remove the spool, then the slow
+    `systemctl kill` of the cgroup, then remove the spool again (Voxtype 1.4 restarts after 1 s and
+    reads the spool first). A "none" result (no daemon) with the port not ours removes it too.
+    **Documented, not fixed:** bin/amd-npu's own curl requests (ping, doctor, warm-up, bench-llm) carry
+    fixed data only; the stop hook runs unsandboxed (sandboxing it risks it not running); with
+    `state_file` disabled a socket stop kills an idle Voxtype (fails closed, doctor warns); the `[api]`
+    relay doesn't check the recipient. Chat: `connection_owned` retries until our UID or 50 ms (gate
+    N4: older kernels show UID 0 before accept), then fails closed. What could still move traffic without a socket
     stop: an endpoint spelt `localhost` (may resolve to ::1, where another account can listen; we
     write 127.0.0.1) or another hand-written host.
   - **Residual risks.** (1) Closed in 0.15.1 for socket stops (above). (2) Slow start: building
