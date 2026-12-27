@@ -1,4 +1,9 @@
 #!/bin/sh
-# Test stand-in for FastFlowLM: no models, never opens the NPU.
-[ "$1" = list ] && { echo '{"models": []}'; exit 0; }
+# Test stand-in for FastFlowLM: never opens the NPU. FAKE_FLM_WHISPER=1: Whisper is downloaded.
+if [ "$1" = list ]; then
+  if [ "$FAKE_FLM_WHISPER" = 1 ]; then echo '{"models": [{"name": "whisper-v3:turbo", "installed": true}]}'
+  else echo '{"models": []}'; fi
+  exit 0
+fi
+[ "$1" = pull ] && exit 0
 exit 1

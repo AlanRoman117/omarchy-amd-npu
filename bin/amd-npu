@@ -10,7 +10,7 @@ set -euo pipefail
 # Local API calls must never go through an HTTP proxy from the environment.
 export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}" NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
 
-VERSION=0.15.2
+VERSION=0.15.3
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 
@@ -436,12 +436,6 @@ meetings_on() { [[ -f $VOXTYPE_CONFIG && $(VOX_SECTION=meeting voxtype_cfg get e
 meetings_settings_off() {  # both already false
   [[ $(VOX_SECTION=meeting voxtype_cfg get enabled) == false && $(VOX_SECTION=meeting voxtype_cfg get offer_enable) == false ]]
 }
-meetings_changes_text() {
-  meetings_settings_off && return 0
-  echo "  [meeting] section: enabled = false, offer_enable = false. Voxtype meetings aren't supported while"
-  echo "    dictation uses the NPU (amd-npu can't verify who receives meeting audio); with these off,"
-  echo "    Voxtype itself refuses every meeting start and stops offering to turn meetings on."
-}
 # Writes [meeting] enabled = false and offer_enable = false, saving the user's values first. The caller
 # restarts Voxtype (it reads its config only at start). Returns 0 when it turned them off (read back
 # from the file), 1 when both were already off, 2 when the file couldn't be edited safely (gate M2:
@@ -517,23 +511,7 @@ voxtype_save_original() {
 timeout_ok() { [[ $1 =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v t="$1" 'BEGIN { exit !(t >= 180) }'; }
 
 # The consent line for the engine switch (nothing when the engine already is whisper).
-voxtype_engine_changes_text() {
-  local e; e=$(voxtype_engine)
-  [[ $e == whisper ]] || echo "  Top of the file: engine = \"whisper\" (now \"$e\"; Voxtype ignores [whisper] while another engine is selected)"
-}
 
-voxtype_changes_text() {
-  echo "  Voxtype's config ($VOXTYPE_CONFIG), [whisper] section:"
-  echo "    mode = \"remote\", remote_endpoint = \"$URL\", remote_model = \"$WHISPER\""
-  [[ -n $(voxtype_cfg get backend) ]] && echo "    the old 'backend' line is removed (Voxtype 1.1 renamed it to 'mode')"
-  timeout_ok "$(voxtype_cfg get remote_timeout_secs)" || echo "    remote_timeout_secs = 180 (long dictations take up to ~1 min to transcribe)"
-  voxtype_engine_changes_text
-  meetings_changes_text
-  echo "  [output] section: pre_recording_command runs amd-npu's dictation guard as each recording"
-  echo "    starts. It cancels the recording if another account holds port $PORT (any command you"
-  echo "    already have there runs after it)."
-  echo "  Your current values are saved, and 'amd-npu disable' or 'remove' puts them back."
-}
 
 # Point Voxtype at the NPU ("remote") or its CPU model ("local", exclusive mode). Backs up and
 # restarts Voxtype only when something changes. Callers ask for consent first (see enable).
@@ -824,14 +802,18 @@ MEETINGS_UNSUPPORTED="Voxtype meetings aren't supported with the NPU plugin: any
 # meeting_state; if a meeting runs, Voxtype sends here and port 52625 isn't this account's, it kills
 # the daemon (SIGKILL: every graceful stop sends the buffered audio first). See CLAUDE.md.
 
-# Starts (or restarts, so an updated unit's watch is set up afresh) the path unit, then runs the guard
-# once for a meeting that may already be running, since a path unit only reacts to changes.
+# Installs the meeting guard's files and units and starts (or restarts, so an updated unit's watch is
+# set up afresh) the path unit, then runs the guard once, since a path unit only reacts to changes.
+# enable calls it last (0.15.3, HANCORE on 02f4352): after the consent, after Voxtype's meetings are
+# off and Voxtype has restarted, and never while a meeting runs (enable defers then). The script is
+# copied here, not earlier: an older guard's running path unit would run the new file at once.
 meeting_guard_on() {
-  echo "  Voxtype meetings aren't supported with the NPU plugin (amd-npu can't verify who receives meeting"
-  echo "    audio). The meeting guard ($MEETING_PATH) stops Voxtype at once if a meeting starts that would"
-  echo "    send here, before its first audio goes out, and tells you; a second time within 2 minutes it"
-  echo "    leaves Voxtype stopped until you start it again. It changes none of Voxtype's settings."
-  echo "    'amd-npu disable' removes it."
+  step "Meeting guard"
+  install_unit "$MEETING_PATH" "$MEETING_PATH_FILE"
+  install_unit "$MEETING_SVC" "$MEETING_SVC_FILE"
+  mkdir -p "$PROXY_DIR"
+  cp "$ROOT/lib/meeting-guard.py" "$MEETING_GUARD"
+  systemctl --user daemon-reload
   systemctl --user enable "$MEETING_PATH" >/dev/null 2>&1 || true
   if systemctl --user restart "$MEETING_PATH" >/dev/null 2>&1; then
     systemctl --user start "$MEETING_SVC" >/dev/null 2>&1 || true
@@ -1124,113 +1106,179 @@ migrate_legacy_unit() {
   note "Replaced $LEGACY_UNIT with $UNIT (old unit kept as a .bak)"
 }
 
-# enable's Voxtype step (its own function so the tests can run it with stand-ins).
-enable_voxtype() {
-  step "Voxtype"
-  local VOX_KEEP_LOCAL=0
-  if [[ -f $VOXTYPE_CONFIG ]]; then
-    # A guard already in the file may be one Voxtype ignores (it resets its whole [output] section on
-    # one bad value). Enable can't fix that, so it stops before saying anything green.
-    guard_installed && enable_stop_if_guard_dropped
-    if voxtype_points_here && [[ -z $(voxtype_cfg get mode) && -n $(voxtype_cfg get backend) ]]; then
-      # Same setting under Voxtype 1.1's new name; drops the deprecation warning on every dictation.
-      voxtype_backup
-      voxtype_cfg set mode=remote -backend
-      voxtype_restart
-      ok "Renamed Voxtype's deprecated 'backend' setting to 'mode'"
-    fi
-    # Meetings on (or offered) while Voxtype is, or is about to be again, on the NPU: ask once.
-    if { voxtype_points_here || [[ -f $VOX_EXCLUSIVE ]]; } && ! meetings_settings_off; then
-      meetings_changes_text
-      if meetings_on; then
-        local rc=1
-        if confirm "Turn Voxtype's meetings off? (Otherwise Voxtype isn't put back on the NPU)"; then
-          rc=0; voxtype_meetings_off || rc=$?
-        fi
-        if (( rc == 0 )) && ! meetings_on; then
-          voxtype_restart
-          ok_later "Voxtype's meetings turned off; Voxtype now refuses meeting starts (your values saved)"
-        else
-          # No, or the edit wasn't safe (gate M1, M2): Voxtype doesn't stay on (or go back to) the NPU.
-          (( rc == 2 )) && bad "$MEETINGS_EDIT_FAILED" || bad "Voxtype stays on its CPU model while its meetings are on. Run 'amd-npu enable' again to turn them off."
-          voxtype_points_here && voxtype_use local
-          VOX_KEEP_LOCAL=1
-        fi
-      elif confirm "Stop Voxtype offering to turn meetings on?"; then
-        local rc=0; voxtype_meetings_off || rc=$?
-        if (( rc == 0 )); then voxtype_restart
-        elif (( rc == 2 )); then note "Voxtype's offer to turn meetings on was left as it is (its config couldn't be edited safely)"; fi
-      fi
-    fi
-    if voxtype_points_here; then
-      if [[ $(voxtype_engine) == whisper ]]; then
-        ok_later "Already pointed at the NPU"
-      else
-        voxtype_engine_changes_text
-        if confirm "Switch Voxtype's engine to Whisper so dictation uses the NPU?"; then
-          voxtype_engine_use_whisper
-          voxtype_restart
-          ok_later "Voxtype's engine switched to Whisper; dictation transcribes on the NPU (previous engine saved)"
-        else
-          note "Voxtype's engine is $(voxtype_engine): dictation doesn't use the NPU. Run 'amd-npu enable' again to switch it."
-        fi
-      fi
-    elif (( VOX_KEEP_LOCAL )); then
-      :  # said no to turning meetings off (or it failed): Voxtype stays on its CPU model (red line above)
-    elif voxtype_exclusive_off; then
-      if voxtype_on_npu; then ok_later "Dictation back on the NPU"
-      else note "$(not_on_npu_note)"; fi
-    else
-      voxtype_changes_text
-      if confirm "Point Voxtype at the NPU$(meetings_on && echo ", turning its meetings off")?"; then
-        # The engine and meetings go first so voxtype_use's restart covers every edit.
-        local rc=0; voxtype_meetings_off || rc=$?
-        if (( rc == 2 )) || meetings_on; then
-          bad "$MEETINGS_EDIT_FAILED"
-          refresh_widget
-          return 0
-        fi
-        voxtype_engine_use_whisper
-        voxtype_use remote
-        voxtype_guard_on
-        enable_stop_if_guard_dropped
-        if voxtype_on_npu; then ok_later "Dictation now transcribes on the NPU, with the dictation guard (previous values saved)"
-        else note "Voxtype's engine is $(voxtype_engine): dictation doesn't use the NPU"; fi
-      else
-        note "Voxtype left as it was. Run 'amd-npu enable' again to switch it."
-      fi
-    fi
-    if { voxtype_points_here || [[ -f $VOX_EXCLUSIVE ]]; } && ! guard_installed; then
-      echo "  Voxtype's config ($VOXTYPE_CONFIG), [output] section: pre_recording_command runs"
-      echo "    amd-npu's dictation guard as each recording starts, cancelling it if another account"
-      echo "    holds port $PORT. Any command you already have there runs after it; 'amd-npu disable'"
-      echo "    or 'remove' takes the guard out again."
-      if confirm "Add the dictation guard to Voxtype?"; then
-        voxtype_guard_on
-        enable_stop_if_guard_dropped
-        flush_later
-        ok "Dictation guard added (recordings stop if port $PORT isn't this account's)"
-      else
-        flush_later
-        note "No guard: if another account takes port $PORT, it would receive your dictation."
-      fi
-    elif guard_installed; then
-      enable_stop_if_guard_dropped
-      flush_later
-      ok "Dictation guard in place"
-    fi
-    flush_later
-  else
-    note "Voxtype isn't set up. Run 'omarchy voxtype install', then 'amd-npu enable' again."
+# Is a Voxtype meeting running or starting (0.15.3, HANCORE on 02f4352)? enable defers everything
+# while one is, so the update never starts the new guard (which stops any meeting that sends here)
+# or edits Voxtype under a live meeting. Read-only. 0 = running, starting or can't tell (deferring
+# is the safe side); 1 = none. Sets MEETING_WHY.
+MEETING_WHY=""
+voxtype_daemon_alive() {
+  local pid="" f=${XDG_RUNTIME_DIR:-}/voxtype/pid
+  [[ -n ${XDG_RUNTIME_DIR:-} && -f $f && -O $f ]] && read -r pid <"$f" 2>/dev/null
+  [[ $pid =~ ^[0-9]{1,9}$ && -O /proc/$pid && $(cat "/proc/$pid/comm" 2>/dev/null) == voxtype ]] && return 0
+  systemctl --user is-active --quiet voxtype.service 2>/dev/null
+}
+meeting_in_progress() {
+  MEETING_WHY=""
+  if [[ -z ${XDG_RUNTIME_DIR:-} ]]; then MEETING_WHY="XDG_RUNTIME_DIR isn't set, so Voxtype's state can't be read"; return 0; fi
+  local vdir=$XDG_RUNTIME_DIR/voxtype first=""
+  voxtype_daemon_alive || return 1  # no Voxtype daemon, so nothing is recording
+  if [[ -e $vdir/meeting_start ]]; then MEETING_WHY="a meeting is starting (Voxtype's start trigger is there)"; return 0; fi
+  if [[ -e $vdir/meeting_state ]]; then
+    first=$(head -c 64 "$vdir/meeting_state" 2>/dev/null | head -n 1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]') || first="?"
+    case $first in
+      idle) ;;
+      recording | paused | finalizing) MEETING_WHY="Voxtype's meeting state is \"$first\""; return 0 ;;
+      *) MEETING_WHY="Voxtype's meeting state can't be read"; return 0 ;;
+    esac
   fi
-  # Still on, e.g. after a "no" above: the guard is the only backstop, so say it again.
+  if [[ -d $vdir/meeting-spool && -n $(ls -A "$vdir/meeting-spool" 2>/dev/null) ]]; then
+    MEETING_WHY="Voxtype holds meeting audio not yet transcribed (meeting-spool)"; return 0
+  fi
+  if [[ ! -e $vdir/meeting_state && -f $VOXTYPE_CONFIG ]]; then
+    local sf; sf=$(VOX_SECTION=. voxtype_cfg get state_file)
+    case ${sf,,} in disabled | none | off | false)
+      [[ $(VOX_SECTION=meeting voxtype_cfg get enabled) == true ]] &&
+        { MEETING_WHY="Voxtype's state_file is disabled and its meetings are on, so a running meeting can't be seen"; return 0; } ;;
+    esac
+  fi
+  return 1
+}
+enable_defer_if_meeting() {
+  meeting_in_progress || return 0
+  bad "A Voxtype meeting may be in progress ($MEETING_WHY), so 'amd-npu enable' changed nothing: no service, guard or Voxtype setting was touched."
+  echo "  Run 'amd-npu enable' again (or Apply plugin update on the card) once the meeting has ended."
+  echo "  If no meeting is running (Voxtype can keep a stale state after a failed resume), restart Voxtype"
+  echo "  first: systemctl --user restart voxtype. With state_file disabled, turn its meetings off instead."
+  exit 3
+}
+
+# What enable would change, shown before anything changes (0.15.3: "make the effect clear before
+# asking"). Sets PLAN_CHANGES=1 if there's anything to apply. Read-only.
+PLAN_CHANGES=0
+enable_plan() {
+  PLAN_CHANGES=0
+  local fresh=0; [[ -f $UNIT_FILE ]] || fresh=1
+  step "What this will do"
+  if (( fresh )) || ! cmp -s "$ROOT/systemd/$UNIT" "$UNIT_FILE" || ! cmp -s "$ROOT/systemd/$PROXY_UNIT" "$PROXY_UNIT_FILE" ||
+    ! cmp -s "$ROOT/systemd/$PROXY_SOCKET" "$PROXY_SOCKET_FILE" || ! cmp -s "$ROOT/lib/proxy.py" "$PROXY_DIR/proxy.py" ||
+    ! cmp -s "$ROOT/lib/dictation-guard.py" "$GUARD"; then
+    PLAN_CHANGES=1
+    echo "  - Install or update amd-npu's services: the NPU server, the API proxy on $URL, and"
+    echo "    amd-npu-proxy.socket, which holds port $PORT for your account. When that socket stops, a"
+    echo "    hook stops Voxtype first if it is mid-dictation (best-effort extra defence)."
+  fi
+  if ! cmp -s "$ROOT/systemd/$MEETING_PATH" "$MEETING_PATH_FILE" || ! cmp -s "$ROOT/systemd/$MEETING_SVC" "$MEETING_SVC_FILE" ||
+    ! cmp -s "$ROOT/lib/meeting-guard.py" "$MEETING_GUARD"; then
+    PLAN_CHANGES=1
+    echo "  - Install or update the meeting guard ($MEETING_PATH). Voxtype meetings aren't supported with"
+    echo "    the NPU plugin (amd-npu can't verify who receives meeting audio): if a Voxtype meeting starts"
+    echo "    while Voxtype points at the NPU, the guard kills Voxtype at once, before its first chunk is"
+    echo "    due, and tells you; a second start within 2 minutes leaves Voxtype stopped. It changes none"
+    echo "    of Voxtype's settings, and starts only after the steps below."
+  fi
+  if [[ -f $VOXTYPE_CONFIG ]]; then
+    local vox=()
+    if voxtype_points_here; then
+      [[ -z $(voxtype_cfg get mode) && -n $(voxtype_cfg get backend) ]] && vox+=("    [whisper]: the old 'backend' line renamed to 'mode' (Voxtype 1.1's name)")
+      local e; e=$(voxtype_engine)
+      [[ $e == whisper ]] || vox+=("    top of the file: engine = \"whisper\" (now \"$e\"; Voxtype ignores [whisper] while another engine is selected)")
+    elif [[ -f $VOX_EXCLUSIVE ]]; then
+      vox+=("    [whisper]: back to the NPU (mode = \"remote\"), as before the NPU-only model")
+    else
+      vox+=("$(voxtype_changes_text_whisper)")
+      local e; e=$(voxtype_engine)
+      [[ $e == whisper ]] || vox+=("    top of the file: engine = \"whisper\" (now \"$e\"; Voxtype ignores [whisper] while another engine is selected)")
+    fi
+    meetings_settings_off || vox+=("    [meeting]: enabled = false, offer_enable = false. With these off Voxtype itself refuses every
+      meeting start and stops offering to turn meetings on.")
+    guard_installed || vox+=("    [output]: pre_recording_command runs amd-npu's dictation guard as each recording starts; it
+      cancels the recording if another account holds port $PORT (a command you have there runs after it).")
+    if (( ${#vox[@]} )); then
+      PLAN_CHANGES=1
+      echo "  - Change Voxtype's config ($VOXTYPE_CONFIG), then restart Voxtype once:"
+      printf '%s\n' "${vox[@]}"
+      echo "    Your current values are saved; 'amd-npu disable' or 'remove' puts them back."
+    fi
+  fi
+  (( PLAN_CHANGES )) || { ok "Nothing to change: amd-npu is up to date"; return 0; }
   if [[ -f $VOXTYPE_CONFIG ]] && voxtype_points_here && meetings_on; then
-    warn "$MEETINGS_UNSUPPORTED"
+    echo "  If you answer no: Voxtype is moved to its CPU model (its meetings stay on, and they aren't"
+    echo "  supported on the NPU); nothing else is changed."
+  else
+    echo "  If you answer no: nothing is changed."
   fi
 }
+# The [whisper] lines of a first pointing at the NPU (for enable_plan).
+voxtype_changes_text_whisper() {
+  echo "    [whisper]: mode = \"remote\", remote_endpoint = \"$URL\", remote_model = \"$WHISPER\""
+  [[ -n $(voxtype_cfg get backend) ]] && echo "      (the old 'backend' line is removed: Voxtype 1.1 renamed it to 'mode')"
+  timeout_ok "$(voxtype_cfg get remote_timeout_secs)" || echo "      remote_timeout_secs = 180 (long dictations take up to ~1 min to transcribe)"
+  return 0
+}
+# "No" to the plan: nothing changes, except that a Voxtype on the NPU with meetings on goes to its
+# CPU model (gate M1 of 0.15.2: never left on the NPU with meetings on).
+enable_decline() {
+  if [[ -f $VOXTYPE_CONFIG ]] && voxtype_points_here && meetings_on; then
+    voxtype_use local
+    voxtype_restart_flush
+    bad "Voxtype moved to its CPU model while its meetings are on. Run 'amd-npu enable' again to turn them off."
+  else
+    note "Nothing changed. Run 'amd-npu enable' again when you want to apply it."
+  fi
+  refresh_widget
+  exit 1
+}
+
+# enable's Voxtype step, after the consent: no questions here (enable_plan showed it all).
+enable_voxtype() {
+  step "Voxtype"
+  if [[ ! -f $VOXTYPE_CONFIG ]]; then
+    note "Voxtype isn't set up. Run 'omarchy voxtype install', then 'amd-npu enable' again."
+    return 0
+  fi
+  # A guard already in the file may be one Voxtype ignores (it resets its whole [output] section on
+  # one bad value). Enable can't fix that, so it stops before saying anything green.
+  guard_installed && enable_stop_if_guard_dropped
+  if voxtype_points_here && [[ -z $(voxtype_cfg get mode) && -n $(voxtype_cfg get backend) ]]; then
+    voxtype_backup
+    voxtype_cfg set mode=remote -backend
+    voxtype_restart
+    ok "Renamed Voxtype's deprecated 'backend' setting to 'mode'"
+  fi
+  # Meetings off first (gate A1): Voxtype is never left on, or put on, the NPU with them on.
+  local rc=0; voxtype_meetings_off || rc=$?
+  if (( rc == 2 )) || meetings_on; then
+    bad "$MEETINGS_EDIT_FAILED"
+    voxtype_points_here && voxtype_use local
+    MEETINGS_LEFT_ON=1
+    return 0
+  fi
+  if (( rc == 0 )); then voxtype_restart; ok_later "Voxtype's meetings turned off; Voxtype now refuses meeting starts (your values saved)"; fi
+  if voxtype_points_here; then
+    if [[ $(voxtype_engine) == whisper ]]; then ok_later "Already pointed at the NPU"
+    else
+      voxtype_engine_use_whisper
+      voxtype_restart
+      ok_later "Voxtype's engine switched to Whisper; dictation transcribes on the NPU (previous engine saved)"
+    fi
+  elif voxtype_exclusive_off; then
+    if voxtype_on_npu; then ok_later "Dictation back on the NPU"; else note "$(not_on_npu_note)"; fi
+  else
+    voxtype_engine_use_whisper
+    voxtype_use remote
+    if voxtype_on_npu; then ok_later "Dictation now transcribes on the NPU (previous values saved)"
+    else note "Voxtype's engine is $(voxtype_engine): dictation doesn't use the NPU"; fi
+  fi
+  if ! guard_installed; then voxtype_guard_on; enable_stop_if_guard_dropped; flush_later; ok "Dictation guard added (recordings stop if port $PORT isn't this account's)"
+  else enable_stop_if_guard_dropped; flush_later; ok "Dictation guard in place"; fi
+  flush_later
+}
+MEETINGS_LEFT_ON=0
 
 cmd_enable() {
   while (($#)); do case $1 in -y | --yes) YES=1 ;; *) die "Unknown option $1" ;; esac; shift; done
+  # Before anything else, and before anything is installed or edited (0.15.3, HANCORE on 02f4352).
+  enable_defer_if_meeting
   cmd_check >/dev/null || die "No supported XDNA2 NPU (run: amd-npu check)."
   npu_guard
   [[ -z $(packages_missing) ]] || die "Packages missing (run: amd-npu install)."
@@ -1260,6 +1308,14 @@ cmd_enable() {
     flm_hidden pull "$WHISPER"
   fi
 
+  # Everything below changes something: say what, ask once, and check again for a meeting that
+  # started while the question waited.
+  enable_plan
+  if (( PLAN_CHANGES )); then
+    confirm "Apply these changes?" || enable_decline
+    enable_defer_if_meeting
+  fi
+
   step "Service"
   migrate_legacy_unit
   local legacy_cors; legacy_cors=$(env_get FLM_CORS 0)
@@ -1283,12 +1339,11 @@ cmd_enable() {
   install_unit "$UNIT" "$UNIT_FILE"
   install_unit "$PROXY_UNIT" "$PROXY_UNIT_FILE"
   install_unit "$PROXY_SOCKET" "$PROXY_SOCKET_FILE"
-  install_unit "$MEETING_PATH" "$MEETING_PATH_FILE"
-  install_unit "$MEETING_SVC" "$MEETING_SVC_FILE"
   mkdir -p "$PROXY_DIR"
   cp "$ROOT/lib/proxy.py" "$PROXY_DIR/proxy.py"
   cp "$ROOT/lib/dictation-guard.py" "$GUARD"
-  cp "$ROOT/lib/meeting-guard.py" "$MEETING_GUARD"
+  # (A changed socket file takes effect on daemon-reload without restarting the socket: the port
+  # stays held, and its stop hook only runs at a stop.)
   systemctl --user daemon-reload
   systemctl --user enable "$UNIT" >/dev/null 2>&1
   if ! systemctl --user is-active --quiet "$PROXY_SOCKET"; then
@@ -1299,7 +1354,6 @@ cmd_enable() {
   fi
   systemctl --user enable "$PROXY_SOCKET" >/dev/null 2>&1
   ok "Port $PORT held for this account ($PROXY_SOCKET)"
-  meeting_guard_on
   restart_server
   rm -f "$RELEASED"
   ok "Running; API on $URL ($(mode)), FastFlowLM behind it on 127.0.0.1:6669"
@@ -1307,6 +1361,12 @@ cmd_enable() {
   enable_voxtype
 
   voxtype_restart_flush  # once, for every Voxtype edit above
+  # The meeting guard last: Voxtype's meetings are off and Voxtype has restarted with that.
+  meeting_guard_on
+  # Still on (the edit wasn't safe): the guard is the only backstop, so say it again.
+  if (( MEETINGS_LEFT_ON )) || { [[ -f $VOXTYPE_CONFIG ]] && voxtype_points_here && meetings_on; }; then
+    warn "$MEETINGS_UNSUPPORTED"
+  fi
   refresh_widget
   echo
   echo "Done. Hold F9 (or Super+Ctrl+X) to dictate."
@@ -1970,8 +2030,8 @@ Setup
   install               NPU runtime + FastFlowLM + memlock limit (sudo, then reboot)
   enable [--yes]        Download Whisper, start the NPU server, point Voxtype at it (and
                         switch its engine to Whisper and its meetings off if needed), install
-                        the dictation and meeting guards (asks before changing Voxtype's
-                        config; --yes skips asking)
+                        the dictation and meeting guards. Shows all of it and asks once first
+                        (--yes skips asking); changes nothing while a Voxtype meeting runs
   disable / remove      Stop, putting Voxtype's own settings (meetings too) back and removing
                         both guards / uninstall
   release / resume      Free the NPU and its memory (dictation on the CPU model) / bring it back

@@ -1,4 +1,5 @@
 #!/bin/sh
-# Test stand-in: no server answers (never reaches the real port 52625).
+# Test stand-in: never reaches the real port 52625. FAKE_SERVER_UP=1 answers HTTP 200.
+if [ "$FAKE_SERVER_UP" = 1 ]; then printf '200'; exit 0; fi
 printf '000'
 exit 7
