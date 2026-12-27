@@ -21,15 +21,17 @@ see `to-do.md`. Renamed from `omarchy-npu-dictation` in 0.2.0.
 | `lib/proxy.py` + `systemd/amd-npu-proxy.service` | The public API on `127.0.0.1:52625`. `enable` copies `proxy.py` to `~/.local/share/amd-npu/`. Default-deny: only the exact method+path pairs in `ROUTES` are forwarded (`/api/pull`, `/load`, `/api/cancel`, `/api/npu/status` are refused); non-plain targets (`%`, trailing `/`, absolute form) get 400 (Python itself collapses a leading `//`). Refuses foreign `Origin`/`Sec-Fetch-Site` (allowlist `AMD_NPU_ALLOWED_ORIGINS`, `*` ignored), bad `Host`, non-JSON bodies on JSON endpoints, models that aren't downloaded (JSON `model` and `name`; multipart must have at most one real `model` field), duplicate/negative/CL+TE lengths. Sets Content-Length itself, 60 s per whole request, 16 concurrent requests (taken after the request arrives), and authenticates every connection it opens to 6669 (0.12.1, HANCORE's second note on 3a5bff5): it connects first, then requires the server end of that exact TCP 4-tuple (local 127.0.0.1:6669, remote our ephemeral port, ESTABLISHED, exactly one) to be this UID in `/proc/net/tcp`, retrying ~50 ms while the accepted socket settles, and only then sends the request (`upstream_connection_owned`). The old 5 s cached listener check left a window where FastFlowLM could exit and another account bind 6669. No cache: ~1 ms per request. Refuses a JSON `backend` key (FastFlowLM 1.0.9). `PartOf=amd-npu.service`; since 0.12.0 it takes its listening socket from `amd-npu-proxy.socket` (fd 3) and binds itself only when started without it |
 | `systemd/amd-npu-proxy.socket` | Holds 127.0.0.1:52625 for this account (`WantedBy=sockets.target`) so the port is never free between proxy/server restarts or while released. `enable` migrates (stops the old proxy, `enable --now` the socket); `disable` lets it go |
 | `lib/dictation-guard.py` | Voxtype's `[output] pre_recording_command`, copied to `~/.local/share/amd-npu/`: cancels the recording (`voxtype record cancel`) and notifies when Voxtype is in remote mode at our URL and 52625's listener isn't this UID. Stdlib only |
-| `lib/meeting-guard.py` + `systemd/amd-npu-meeting-guard.{path,service}` | The meeting guard (see "Meeting guard" below): the path unit watches `%t/voxtype/meeting_state`, the oneshot runs the script (copied to `~/.local/share/amd-npu/`), which SIGKILLs the Voxtype daemon when a meeting runs while 52625 isn't this UID's. Stdlib only |
+| `lib/meeting-guard.py` + `systemd/amd-npu-meeting-guard.{path,service}` | The meeting guard (see "Meeting guard" below): the path unit watches `%t/voxtype/meeting_start` and `meeting_state`, the oneshot runs the script (copied to `~/.local/share/amd-npu/`), which SIGKILLs the Voxtype daemon when a meeting starts that would send here (meetings aren't supported since 0.15.2; the path unit also watches the `meeting_start` trigger). Stdlib only |
 
 Modes, all driven by `server.env`: **whisper** (`FLM_LLM=` empty), **share** (LLM + `FLM_ASR=1`),
 **exclusive** (LLM + `FLM_ASR=0`, Voxtype switched to `mode = "local"`, notifications both ways).
 `FLM_EMBED=1` (`amd-npu embed on`, 0.10.0) adds the embedding model in any mode; `env_write` keeps it
 unless told otherwise, so `unload`, `resume` and `enable` don't drop it.
 
-## Current state (2026-12-26)
+## Current state (2026-12-27)
 
+- 0.15.2: Voxtype meetings aren't supported on the NPU; they fail closed (HANCORE's Medium on 335e6fb,
+  see "Meetings aren't supported" below). 0.16 plans a recipient-verifying transport (to-do.md).
 - 0.15.1: HANCORE's two Mediums on ff756c7 (marketplace review omacom/omarchy-plugin-marketplace#19624):
   the chat checks the recipient of every request, and the socket's ExecStopPre/Post stop Voxtype before
   the port is released; plus Voxtype 1.4.1 compatibility (meeting spool, restart delay, new engines).
@@ -192,6 +194,39 @@ because only NPU dictations are counted.
   stopping the socket (`systemctl --user stop amd-npu-proxy.socket amd-npu-proxy.service`), then
   `voxtype record start`: the log shows "pre_recording hook failed ... nothing holds port 52625 for this account" and the
   state is idle ~50 ms after the hook (0.15.0; it was 2 s before, see Voxtype 1.3.0). Restart the socket after.
+- **Meetings aren't supported (0.15.2, 2026-12-27; HANCORE's Medium on 335e6fb, #19624).** HANCORE:
+  "Keep the meeting service change blocked until each recording request verifies its recipient or the
+  recording path fails closed." Voxtype sends every meeting chunk over plain HTTP with no hook per
+  request, so no check of ours can verify the recipient of a meeting's later requests (the socket-stop
+  hooks were best-effort and allowed release if the guard failed). So meetings fail closed:
+  - `evaluate()` kills whenever a meeting is starting or active and `[whisper]` points here (yes or
+    unknown), **whoever holds the port** (the owner is only logged and stamped, `own` included). An
+    unexpected exception kills too.
+  - **Start trigger.** Every start route (CLI, tray, panel, auto-detect, which runs `voxtype meeting
+    start`) writes `$XDG_RUNTIME_DIR/voxtype/meeting_start`; Voxtype 1.4 keeps it until the meeting
+    records or is refused (`check_meeting_start`, `ack_meeting_start`). The path unit now also watches
+    it, and the guard treats its presence as a meeting starting (`kind = "starting"`), so on 1.4 the kill
+    lands while capture and the meeting are still being built: nothing can be sent before the first
+    chunk (≥ 5 s of audio). This removes the old "slow start" race for trigger starts. On 1.3.2 the
+    trigger is removed at pickup, so the `recording` write is the signal, as before. systemd's
+    `TRIGGER_PATH` isn't usable with two specs (it reported the wrong file in a test), so the guard
+    looks at both files every time.
+  - **Crash resume (1.4)** starts without a trigger, only after a kill within 120 s; the spool is
+    removed by then, and its `recording` write gets the kill (a second kill halts). On 1.4.1 resume
+    fails anyway with a remote model (upstream draft in to-do.md).
+  - **Measured (stub daemon, real path unit with the service's sandbox):** on AC ~45 ms from the
+    write to the kill decision; on battery with power-saver 90-100 ms; trigger start 91 ms (battery).
+    The first chunk needs `chunk_duration_secs` of audio (30 s default, 5 s minimum).
+  - **Status/doctor/card:** with `[meeting] enabled = true` and Voxtype pointing here, a red line
+    (`MEETINGS_UNSUPPORTED` in bin/amd-npu, ready=1) and a red card line (`meetingsOn`); the old
+    "covers their start" warning and the chunk-length advice are gone. `enable` warns with the same
+    text and doesn't offer to switch meetings off: nothing leaks if they stay on, Voxtype's Settings
+    panel turns them off in one click, and a switch would add another saved-and-restored setting to
+    `disable`.
+  - **Socket-stop hooks** stay as best-effort extra defence for dictation (and the meeting branch for
+    the short instant a meeting is being stopped anyway, or a stale state); nothing relies on them.
+  - The rest of the meeting-guard notes below describe 0.15.0-0.15.1, when the port's owner decided; the
+    mechanics (pidfd kill, spool, halt rules, path-unit facts, sandbox) are unchanged.
 - **Meeting guard (Voxtype 1.3.2 source read 2026-12-24; review in the lab's `voxtype13/meeting-guard/REVIEW.md`).**
   - **Why a kill.** Voxtype has no pre-meeting hook. Every graceful stop sends the buffered audio:
     `meeting stop` writes `finalizing` and transcribes the tail; SIGTERM / `systemctl stop` run
@@ -243,8 +278,9 @@ because only NPU dictations are counted.
     start time, taken before it read the config, and the `voxtype/pid` mtime; gate F7), daemon argv with
     `-c`/`--config`, or an environment that sets `VOXTYPE_REMOTE_ENDPOINT` (overrides the file in
     `src/config/load.rs`) or `XDG_CONFIG_HOME`, or that can't be checked. Kill iff state active/unknown,
-    owner `other`/`none`, points not `no`. Parse noise alone never kills; unknowns never open the port.
-    An unexpected exception -> `fail_closed()`: kill unless the port is `own`.
+    owner `other`/`none`, points not `no` (0.15.1; since 0.15.2 the owner doesn't matter). Parse noise
+    alone never killed with our port held (0.15.1); unknowns never open the port. An unexpected exception
+    -> `fail_closed()`: kill unless the port was `own` (0.15.1; since 0.15.2 always kill).
   - **Daemon and kill.** PID from `voxtype/pid`, checked live, not a zombie, this UID, `Name: voxtype`;
     if that fails, a `/proc` scan for this UID's `voxtype` processes with `daemon` in argv; the start
     time (stat field 22) is recorded for each. `kill_exact()` (gate C2) opens a pidfd, re-checks
@@ -310,9 +346,9 @@ because only NPU dictations are counted.
     shape against a stub: kill decided 17-33 ms into ExecStopPre, the port released 32-41 ms after that (two runs). Every way the
     socket stops: `disable`/`remove` (Voxtype was already restarted off our port by `voxtype_restore`,
     so nothing to kill), `systemctl --user stop`, a failure, user-manager shutdown; `enable`/update never
-    restarts it (keep that). This closes the old residual (1) "port lost mid-meeting" and the older
-    mid-dictation gap for every orderly release (Voxtype has no per-request hook, so it isn't a
-    per-request check); the 0.5 s recheck isn't needed. **Not covered (gate N2, N3):** a recording that
+    restarts it (keep that). This narrowed the old residual (1) "port lost mid-meeting" and the older
+    mid-dictation gap for orderly releases only (Voxtype has no per-request hook, so it isn't a
+    per-request check; HANCORE didn't accept it as closing anything, hence 0.15.2). Best-effort only. **Not covered (gate N2, N3):** a recording that
     starts after ExecStopPre read the state, and whose start check still saw our port, is only caught
     by ExecStopPost, ~30-50 ms after the release; the user manager killed outright (no hook runs, its
     services die with it); a missing or failing guard script (the `-` prefix never blocks the stop).
@@ -338,7 +374,8 @@ because only NPU dictations are counted.
     N4: older kernels show UID 0 before accept), then fails closed. What could still move traffic without a socket
     stop: an endpoint spelt `localhost` (may resolve to ::1, where another account can listen; we
     write 127.0.0.1) or another hand-written host.
-  - **Residual risks.** (1) Closed in 0.15.1 for socket stops (above). (2) Slow start: building
+  - **Residual risks (0.15.1; since 0.15.2 meetings are stopped at their start, so 1, 2 and 5 are moot for
+    trigger starts).** (1) Narrowed in 0.15.1 for socket stops (above). (2) Slow start: building
     the meeting (an `ml` diarizer) longer than `chunk_duration_secs` means the first chunk follows the
     state write by ~50 ms, a race with the guard. (3) CLI file paths (`meeting import`, `retranscribe`,
     `recover --finish`, `voxtype transcribe <file>`) write no `meeting_state`. (4) `state_file`
