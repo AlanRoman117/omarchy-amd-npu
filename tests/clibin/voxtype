@@ -1,6 +1,10 @@
 #!/bin/sh
 # Test stand-in for the Voxtype CLI: answers nothing (the guard-effective check reads "unknown").
 # FAKE_VOX_SLEEP: seconds to hang first (to test bin/amd-npu's 3 s timeout).
+# FAKE_VOX_MEETING_ENABLED: what `config get meeting.enabled` prints (exit 0).
 [ -n "$FAKE_LOG" ] && printf 'voxtype %s\n' "$*" >>"$FAKE_LOG"
 [ -n "$FAKE_VOX_SLEEP" ] && sleep "$FAKE_VOX_SLEEP"
+case " $* " in
+  *" config get meeting.enabled "*) [ -n "$FAKE_VOX_MEETING_ENABLED" ] && { echo "$FAKE_VOX_MEETING_ENABLED"; exit 0; } ;;
+esac
 exit 1

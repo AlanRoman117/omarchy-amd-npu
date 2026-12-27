@@ -9,12 +9,17 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(dirname "$HERE")
 CLI=$ROOT/bin/amd-npu
 T=$(mktemp -d)
-trap '[[ -n ${KEEP:-} ]] && echo "kept $T" || rm -rf "$T"' EXIT
+# The stand-in daemons fakebin/systemctl starts are our own processes; stopped here by PID.
+kill_stubs() { local p; [[ -f $T/run/fake-systemd/stubs ]] && while read -r p; do kill "$p" 2>/dev/null; done <"$T/run/fake-systemd/stubs"; return 0; }
+trap 'kill_stubs; [[ -n ${KEEP:-} ]] && echo "kept $T" || rm -rf "$T"' EXIT
 export HOME=$T/home XDG_CONFIG_HOME=$T/config XDG_RUNTIME_DIR=$T/run FAKE_LOG=$T/calls.log
 export PATH=$HERE/clibin:$HERE/fakebin:/usr/bin
-unset FAKE_ACTIVE FAKE_SYSTEMCTL_RC VOXTYPE_REMOTE_ENDPOINT
-mkdir -p "$HOME/.local/share/amd-npu" "$XDG_CONFIG_HOME/systemd/user" "$XDG_CONFIG_HOME/voxtype" "$XDG_RUNTIME_DIR"
+unset FAKE_ACTIVE FAKE_SYSTEMCTL_RC VOXTYPE_REMOTE_ENDPOINT FAKE_VOX_RESTART
+mkdir -p "$HOME/.local/share/amd-npu" "$XDG_CONFIG_HOME/systemd/user" "$XDG_CONFIG_HOME/voxtype" "$XDG_RUNTIME_DIR" "$T/stubbin"
 chmod 700 "$XDG_RUNTIME_DIR"
+ln -s /usr/bin/sleep "$T/stubbin/voxtype"  # what a Voxtype restart starts (fakebin/systemctl)
+export FAKE_VOX_STUB=$T/stubbin/voxtype
+unset FAKE_VOX_MEETING_ENABLED
 pass=0 fail=0
 ok() { pass=$((pass + 1)); printf '  ok   %s\n' "$1"; }
 no() { fail=$((fail + 1)); printf '  FAIL %s\n' "$1"; [[ -n ${2-} ]] && printf '%s\n' "$2" | sed 's/^/       /' | head -20; }
@@ -195,12 +200,12 @@ check "after 60 s it asks again" grep -q "config get" "$FAKE_LOG"
 check "the timeout is never reported as yes/no" [ "$(FAKE_VOX_SLEEP=0 "$CLI" status --json | jq -r '.guardIgnored')" = false ]
 
 echo "no XDG_RUNTIME_DIR"
-check "the stamp paths are empty, so remove never touches /tmp" bash -c 'env -u XDG_RUNTIME_DIR bash -c '"'"'source <(sed "/^case \${1:-help} in/,\$d" "$1"); [[ -z $MEETING_STAMP_DIR && -z $MEETING_STAMP ]]'"'"' _ "$1"' _ "$CLI"
+check "the stamp paths are empty, so remove never touches /tmp" bash -c 'env -u XDG_RUNTIME_DIR bash -c '"'"'source <(sed "/^case \${1:-help} in/,\$d" "$1"); set +e; [[ -z $MEETING_STAMP_DIR && -z $MEETING_STAMP ]]'"'"' _ "$1"' _ "$CLI"
 check "remove guards the rm" grep -q '\[\[ -n \$MEETING_STAMP_DIR \]\] && rm -rf "\$MEETING_STAMP_DIR"' "$CLI"
 
 echo "A1: Voxtype's own meeting switch"
 # Runs one bin/amd-npu function with the sandbox's stand-ins; stdin answers the prompts.
-fn() { local f=$1; shift; ( set -o pipefail; bash -c 'source <(sed "/^case \${1:-help} in/,\$d" "$1"); ROOT=$2; shift 2; "$@"' _ "$CLI" "$ROOT" "$f" "$@" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' ); }
+fn() { local f=$1; shift; ( set -o pipefail; bash -c 'source <(sed "/^case \${1:-help} in/,\$d" "$1"); set +e; ROOT=$2; shift 2; "$@"' _ "$CLI" "$ROOT" "$f" "$@" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' ); }
 VC=$XDG_CONFIG_HOME/voxtype/config.toml
 mget() { python3 -I -c 'import sys, tomllib; m = tomllib.load(open(sys.argv[1], "rb")).get("meeting", {}); print(m.get(sys.argv[2], "unset"))' "$VC" "$1"; }
 local_config() {  # Voxtype on its CPU model, not yet pointed here; $1 = [meeting] lines
@@ -347,14 +352,14 @@ check "disable: one Voxtype restart for the guard, [whisper] and meetings edits"
 check "disable: the socket goes before Voxtype is restarted (its stop hook sees the old daemon)" bash -c 's=$(grep -n "disable --now amd-npu-proxy.socket" "$1" | cut -d: -f1); r=$(grep -n "restart voxtype.service" "$1" | cut -d: -f1); [ -n "$s" ] && [ -n "$r" ] && [ "$s" -lt "$r" ]' _ "$FAKE_LOG"
 check "disable: the meeting guard goes only after the restart (gate D1)" bash -c 'r=$(grep -n "restart voxtype.service" "$1" | cut -d: -f1); m=$(grep -n "disable --now amd-npu-meeting-guard.path" "$1" | cut -d: -f1); [ -n "$m" ] && [ -n "$r" ] && [ "$r" -lt "$m" ]' _ "$FAKE_LOG"
 reset_state; config "" "enabled = false"; : >"$FAKE_LOG"
-out=$(FAKE_ACTIVE="$FAKE_ACTIVE voxtype.service=failed" fn voxtype_use local)
-check "a restart that doesn't come up (start limit) is red, with the fix" grep -q "Voxtype didn't restart (voxtype.service failed): run systemctl --user reset-failed voxtype.service && systemctl --user start voxtype" <<<"$out"
+out=$(FAKE_VOX_RESTART=failed fn voxtype_use local)
+check "a restart that doesn't come up (start limit) is red, with the fix" bash -c 'grep -q "Voxtype.s restart couldn.t be verified: voxtype.service is failed" <<<"$1" && grep -q "systemctl --user reset-failed voxtype.service && systemctl --user start voxtype" <<<"$1"' _ "$out"
 reset_state; config "" "enabled = false"
 
 echo "0.15.3: enable defers while a Voxtype meeting runs (HANCORE on 02f4352)"
 VD=$XDG_RUNTIME_DIR/voxtype; mkdir -p "$VD" "$T/vbin"; ln -sf /usr/bin/sleep "$T/vbin/voxtype"
 start_daemon() { "$T/vbin/voxtype" 60 & DPID=$!; echo "$DPID" >"$VD/pid"; }  # our own stand-in daemon
-stop_daemon() { kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; rm -f "$VD/pid"; }
+stop_daemon() { kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; rm -f "$VD/pid"; kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.*; }
 clear_vd() { rm -rf "$VD/meeting_state" "$VD/meeting_start" "$VD/meeting-spool"; }
 mip() { fn meeting_in_progress >/dev/null; echo $?; }
 config "" "enabled = true"; start_daemon
@@ -430,6 +435,103 @@ if "$CLI" check >/dev/null 2>&1 || [ "${FORCE_ENABLE_TEST:-}" = 1 ]; then
   check "  meetings off, Voxtype on the NPU" bash -c '[ "$(python3 -I -c "import sys, tomllib; print(tomllib.load(open(sys.argv[1], \"rb\"))[\"meeting\"][\"enabled\"])" "$1")" = False ] && grep -q 52625 "$1"' _ "$VC"
   check "  the guard starts only after Voxtype restarted without meetings" bash -c 'v=$(grep -n "restart voxtype.service" "$1" | head -1 | cut -d: -f1); g=$(grep -n "restart amd-npu-meeting-guard.path" "$1" | head -1 | cut -d: -f1); [ -n "$v" ] && [ -n "$g" ] && [ "$v" -lt "$g" ]' _ "$FAKE_LOG"
   check "  the socket is never restarted" bash -c '! grep -q "restart amd-npu-proxy.socket" "$1"' _ "$FAKE_LOG"
+
+  echo "0.15.4: the guard starts only after Voxtype's restart is verified (HANCORE on 4d00653)"
+  older_install() {  # Voxtype on the NPU with meetings on, the meeting guard's files older
+    install_all
+    echo "# older guard" >>"$HOME/.local/share/amd-npu/meeting-guard.py"
+    echo "# older guard" >>"$XDG_CONFIG_HOME/systemd/user/amd-npu-meeting-guard.path"
+    reset_state; config "" "enabled = true"; rm -f "$XDG_RUNTIME_DIR"/amd-npu-flm-list.*.json; : >"$FAKE_LOG"
+  }
+  guard_untouched() {
+    grep -q "# older guard" "$HOME/.local/share/amd-npu/meeting-guard.py" && grep -q "# older guard" "$XDG_CONFIG_HOME/systemd/user/amd-npu-meeting-guard.path" &&
+      ! grep -qE "restart amd-npu-meeting-guard.path|start amd-npu-meeting-guard.service|enable amd-npu-meeting-guard" "$FAKE_LOG"
+  }
+  for mode in failed activating nostate stale keep; do
+    older_install
+    [[ $mode == keep ]] && { FAKE_VOX_RESTART= "$HERE/fakebin/systemctl" --user restart voxtype.service; sleep 0.3; : >"$FAKE_LOG"; }  # a daemon from before
+    out=$(FAKE_VOX_RESTART=$mode "$CLI" enable --yes </dev/null 2>&1); rc=$?
+    case $mode in
+      failed) why="voxtype.service is failed" ;;
+      activating) why="voxtype.service is activating" ;;
+      nostate | stale) why="it hasn't finished starting (no fresh state file" ;;
+      keep) why="started before the restart (it may run older settings)" ;;
+    esac
+    check "restart $mode: exit 4 with why ($why)" bash -c '[ "$1" = 4 ] && grep -q "restart couldn.t be verified" <<<"$2" && grep -qF -- "$3" <<<"$2"' _ "$rc" "$out" "$why"
+    check "  the meeting guard wasn't installed or started" guard_untouched
+    check "  says the settings stay and the guard didn't start" grep -q "The meeting guard wasn't installed or started" <<<"$out"
+    check "  the update stays pending" [ "$(json | jq -r .stale)" = true ]
+    check "  meetings off is kept (safe), with the original saved" bash -c '[ "$(python3 -I -c "import sys, tomllib; print(tomllib.load(open(sys.argv[1], \"rb\"))[\"meeting\"][\"enabled\"])" "$1")" = False ] && [ -f "$2" ]' _ "$VC" "$XDG_CONFIG_HOME/amd-npu/voxtype/original-meeting.json"
+    check "  one Voxtype restart, not two (the EXIT trap doesn't repeat it)" [ "$(grep -c "restart voxtype.service" "$FAKE_LOG")" = 1 ]
+    kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.*
+  done
+  # No Voxtype edit, a voxtype.service daemon older than its config (a hand edit, no restart): the
+  # plan lists one restart (gate L2), and the verified path runs after yes.
+  older_install; config "" $'enabled = false\noffer_enable = false'
+  FAKE_VOX_RESTART= "$HERE/fakebin/systemctl" --user restart voxtype.service; sleep 0.4; touch "$VC"; : >"$FAKE_LOG"
+  out=$("$CLI" enable --yes </dev/null 2>&1); rc=$?
+  check "no edit, Voxtype older than its config: the plan lists a restart" grep -q "Restart Voxtype once: it's running settings older than its config file" <<<"$out"
+  check "  exit 0 after one verified restart, guard installed after it" bash -c '[ "$1" = 0 ] && [ "$(grep -c "restart voxtype.service" "$3")" = 1 ] && ! grep -q "# older guard" "$2"' _ "$rc" "$HOME/.local/share/amd-npu/meeting-guard.py" "$FAKE_LOG"
+  kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.*
+
+  # Gate M1: a Voxtype outside voxtype.service is checked by its own start time.
+  outside_daemon() {  # our own stand-in daemon, started outside the (fake) unit; its pid in the pid file
+    mkdir -p "$XDG_RUNTIME_DIR/voxtype"
+    setsid "$T/stubbin/voxtype" 300 </dev/null >/dev/null 2>&1 & echo $! >>"$XDG_RUNTIME_DIR/fake-systemd/stubs"
+    echo $! >"$XDG_RUNTIME_DIR/voxtype/pid"; sleep 0.2
+  }
+  mkdir -p "$XDG_RUNTIME_DIR/fake-systemd"
+  for unit in none inactive; do
+    nu=""; [[ $unit == none ]] && nu=1
+    older_install; outside_daemon; : >"$FAKE_LOG"  # the edit (meetings off) comes after its start
+    out=$(FAKE_NO_VOX_UNIT=$nu "$CLI" enable --yes </dev/null 2>&1); rc=$?
+    check "unit $unit, a live Voxtype outside it older than the edit: exit 4, restart it yourself" bash -c '[ "$1" = 4 ] && grep -q "runs outside voxtype.service and started before its config file.s last change" <<<"$2" && grep -q "Restart Voxtype yourself" <<<"$2"' _ "$rc" "$out"
+    check "  the meeting guard wasn't installed or started" guard_untouched
+    check "  voxtype.service wasn't started (it would only hit Voxtype's instance lock)" bash -c '! grep -q "restart voxtype.service" "$1"' _ "$FAKE_LOG"
+    check "  the update stays pending" [ "$(json | jq -r .stale)" = true ]
+    kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.* "$XDG_RUNTIME_DIR/voxtype/pid"
+  done
+  older_install; rm -f "$XDG_RUNTIME_DIR/voxtype/pid"; : >"$FAKE_LOG"
+  out=$(FAKE_NO_VOX_UNIT=1 "$CLI" enable --yes </dev/null 2>&1); rc=$?
+  check "no unit and no Voxtype running: exit 0, guard installed" bash -c '[ "$1" = 0 ] && ! grep -q "# older guard" "$2"' _ "$rc" "$HOME/.local/share/amd-npu/meeting-guard.py"
+  older_install; config "" $'enabled = false\noffer_enable = false'; sleep 0.05; outside_daemon; : >"$FAKE_LOG"
+  out=$(FAKE_NO_VOX_UNIT=1 "$CLI" enable --yes </dev/null 2>&1); rc=$?
+  check "no unit, no edit, an outside Voxtype newer than its config: exit 0, guard installed" bash -c '[ "$1" = 0 ] && ! grep -q "# older guard" "$2"' _ "$rc" "$HOME/.local/share/amd-npu/meeting-guard.py"
+  touch "$VC"; reset_state
+  out=$(FAKE_NO_VOX_UNIT=1 fn voxtype_verify_unchanged 2>&1); rc=$?
+  check "no unit, no edit, an outside Voxtype older than its config: refused" bash -c '[ "$1" != 0 ] && grep -q "runs outside voxtype.service" <<<"$2"' _ "$rc" "$out"
+  local_config "enabled = true"; touch "$VC"
+  out=$(FAKE_NO_VOX_UNIT=1 fn voxtype_verify_unchanged 2>&1); rc=$?
+  check "  also when the file no longer points here (it may still send here)" bash -c '[ "$1" != 0 ] && grep -q "runs outside voxtype.service" <<<"$2"' _ "$rc" "$out"
+  kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.* "$XDG_RUNTIME_DIR/voxtype/pid"
+
+  # Gate L1: other commands warn (exit 0) when a new live Voxtype hasn't written its state yet;
+  # a real failure is still an error; enable stays strict (above).
+  reset_state; config "" $'enabled = false\noffer_enable = false'
+  out=$(FAKE_VOX_RESTART=nostate bash -c 'source <(sed "/^case \${1:-help} in/,\$d" "$1"); set +e; voxtype_restart; voxtype_restart_flush; echo "rc=$?"' _ "$CLI" 2>&1)
+  check "not finished starting, not enable: a warning, rc 0" bash -c 'grep -q "rc=0" <<<"$1" && grep -q "hasn.t finished starting after 10 s" <<<"$1" && ! grep -q "couldn.t be verified" <<<"$1"' _ "$out"
+  kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.*
+  out=$(FAKE_VOX_RESTART=nostate bash -c 'source <(sed "/^case \${1:-help} in/,\$d" "$1"); set +e; VERIFY_STRICT=1; voxtype_restart; voxtype_restart_flush; echo "rc=$?"' _ "$CLI" 2>&1)
+  check "  strict (enable): an error, rc 1" bash -c 'grep -q "rc=1" <<<"$1" && grep -q "couldn.t be verified: it hasn.t finished starting" <<<"$1"' _ "$out"
+  kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.*
+  FAKE_VOX_RESTART= "$HERE/fakebin/systemctl" --user restart voxtype.service; sleep 0.4
+  out=$(FAKE_VOX_RESTART=keep bash -c 'source <(sed "/^case \${1:-help} in/,\$d" "$1"); set +e; voxtype_restart; voxtype_restart_flush; echo "rc=$?"' _ "$CLI" 2>&1)
+  check "  an old main process is still an error when not strict" bash -c 'grep -q "rc=1" <<<"$1" && grep -q "started before the restart" <<<"$1"' _ "$out"
+  kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.*
+  older_install; config "" $'enabled = false\noffer_enable = false'; sleep 0.05
+  FAKE_VOX_RESTART= "$HERE/fakebin/systemctl" --user restart voxtype.service; sleep 0.4; : >"$FAKE_LOG"
+  out=$("$CLI" enable --yes </dev/null 2>&1); rc=$?
+  check "no edit, Voxtype started after its config: exit 0, guard installed, no restart" bash -c '[ "$1" = 0 ] && ! grep -q "# older guard" "$2" && ! grep -q "restart voxtype.service" "$3"' _ "$rc" "$HOME/.local/share/amd-npu/meeting-guard.py" "$FAKE_LOG"
+  kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.*
+  older_install
+  out=$(FAKE_VOX_MEETING_ENABLED=true "$CLI" enable --yes </dev/null 2>&1); rc=$?
+  check "Voxtype itself still reads meetings on: exit 4, no guard" bash -c '[ "$1" = 4 ] && grep -q "Voxtype reads meeting.enabled as \"true\"" <<<"$2"' _ "$rc" "$out"
+  check "  the meeting guard wasn't installed or started" guard_untouched
+  kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.*
+  older_install
+  out=$(FAKE_VOX_MEETING_ENABLED=false "$CLI" enable --yes </dev/null 2>&1); rc=$?
+  check "verified restart: exit 0, the guard installed after it" bash -c '[ "$1" = 0 ] && ! grep -q "# older guard" "$2" && v=$(grep -n "restart voxtype.service" "$3" | head -1 | cut -d: -f1); g=$(grep -n "restart amd-npu-meeting-guard.path" "$3" | head -1 | cut -d: -f1); [ -n "$v" ] && [ -n "$g" ] && [ "$v" -lt "$g" ]' _ "$rc" "$HOME/.local/share/amd-npu/meeting-guard.py" "$FAKE_LOG"
+  kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.*
   unset FAKE_PACMAN_RC FAKE_SYSTEMD_RUN FAKE_FLM_WHISPER FAKE_SERVER_UP
 else
   echo "  skip full enable tests: 'amd-npu check' fails here (no XDNA2 NPU)"
@@ -438,7 +540,7 @@ install_all; reset_state; config "" "enabled = false"
 
 echo "meeting_guard_on (enable)"
 : >"$FAKE_LOG"
-out=$(bash -c 'source <(sed "/^case \${1:-help} in/,\$d" "$1"); ROOT=$2; meeting_guard_on' _ "$CLI" "$ROOT" 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
+out=$(bash -c 'source <(sed "/^case \${1:-help} in/,\$d" "$1"); set +e; ROOT=$2; meeting_guard_on' _ "$CLI" "$ROOT" 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
 calls=$(cat "$FAKE_LOG")
 check "enables, restarts the path unit, runs the guard once" bash -c 'grep -qx "systemctl --user enable amd-npu-meeting-guard.path" <<<"$1" && grep -qx "systemctl --user restart amd-npu-meeting-guard.path" <<<"$1" && grep -qx "systemctl --user start amd-npu-meeting-guard.service" <<<"$1"' _ "$calls"
 check "in that order, after its files are installed (daemon-reload first)" bash -c '[ "$(grep -nE "daemon-reload|enable amd|restart amd|start amd" <<<"$1" | cut -d: -f2 | cut -d" " -f3 | tr "\n" " ")" = "daemon-reload enable restart start " ]' _ "$calls"
@@ -462,6 +564,35 @@ touch "$XDG_CONFIG_HOME/systemd/user/amd-npu-meeting-guard.path.bak.1"
 check "remove deletes the guard units, backups, script and stamp" bash -c '! ls "$1"/amd-npu-meeting-guard* "$2"/meeting-guard.py "$3" 2>/dev/null | grep -q .' _ \
   "$XDG_CONFIG_HOME/systemd/user" "$HOME/.local/share/amd-npu" "$XDG_RUNTIME_DIR/amd-npu-meeting-guard"
 check "remove never ran sudo for real" bash -c '! grep -q "Packages and memlock setting removed" "$1"' _ "$T/remove.out"
+
+
+echo "disable / remove when Voxtype's restart can't be verified (0.15.4)"
+mkdir -p "$HOME/.local/share/amd-npu"  # remove above took it
+install_all; config "" "enabled = true"; : >"$FAKE_LOG"
+out=$(FAKE_VOX_RESTART=failed "$CLI" disable </dev/null 2>&1); rc=$?
+check "disable: exit 4, red line naming 'amd-npu disable'" bash -c '[ "$1" = 4 ] && grep -q "restart couldn.t be verified: voxtype.service is failed" <<<"$2" && grep -q "run .amd-npu disable. again" <<<"$2"' _ "$rc" "$out"
+check "  still turns the guard off" grep -qx "systemctl --user disable --now amd-npu-meeting-guard.path amd-npu-meeting-guard.service" "$FAKE_LOG"
+kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.*
+install_all; config "" "enabled = true"
+out=$(FAKE_VOX_RESTART=failed "$CLI" remove </dev/null 2>&1); rc=$?
+check "remove: goes on to the end, then exit 4" bash -c '[ "$1" = 4 ] && ! ls "$2"/amd-npu-meeting-guard* 2>/dev/null | grep -q .' _ "$rc" "$XDG_CONFIG_HOME/systemd/user"
+kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.*
+mkdir -p "$HOME/.local/share/amd-npu"
+install_all; config "" "enabled = true"
+out=$("$CLI" disable </dev/null 2>&1); rc=$?
+check "disable with a verified restart: exit 0" [ "$rc" = 0 ]
+kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.*
+for c in resume release unload; do
+  install_all; config "" "enabled = true"
+  out=$(FAKE_VOX_RESTART=failed FAKE_SERVER_UP=1 "$CLI" "$c" </dev/null 2>&1); rc=$?
+  if grep -q "restart couldn.t be verified" <<<"$out"; then
+    check "$c: exit 4 when its Voxtype restart can't be verified" [ "$rc" = 4 ]
+  else
+    check "$c exits 4 when Voxtype's restart can't be verified (no restart in this setup; source check)" bash -c 'sed -n "/^cmd_$2() {/,/^}/p" "$1" | grep -q "(( VOX_RESTART_FAILED )) && exit 4"' _ "$CLI" "$c"
+  fi
+  kill_stubs; rm -f "$XDG_RUNTIME_DIR"/fake-systemd/voxtype.*
+done
+check "load exits 4 when Voxtype's restart can't be verified (source check)" bash -c 'sed -n "/^cmd_load() {/,/^}/p" "$1" | grep -q "(( VOX_RESTART_FAILED )) && exit 4"' _ "$CLI"
 
 echo
 echo "$pass passed, $fail failed"

@@ -30,6 +30,8 @@ unless told otherwise, so `unload`, `resume` and `enable` don't drop it.
 
 ## Current state (2026-12-27)
 
+- 0.15.4: the meeting guard starts only after Voxtype's restart is verified (HANCORE's Medium on
+  4d00653; see "Restart verification" below).
 - 0.15.3: `enable` defers while a Voxtype meeting runs and shows its whole effect before one question
   (HANCORE's Medium on 02f4352; see "Upgrade order" below).
 - 0.15.2: Voxtype meetings aren't supported on the NPU; they fail closed (HANCORE's Medium on 335e6fb,
@@ -215,7 +217,7 @@ because only NPU dictations are counted.
      nothing, and "no" should mean no change). Then the meeting check again (a meeting may have
      started while the question waited).
   4. Server units, proxy, dictation guard, server restart; then `enable_voxtype` (no questions: meetings
-     off first, then [whisper]/engine, the dictation guard); then one Voxtype restart; then
+     off first, then [whisper]/engine, the dictation guard); then one Voxtype restart, verified (0.15.4); then
      `meeting_guard_on` installs its own units and script and starts the path unit, last. The script is
      copied only there: an older guard's running path unit would otherwise run the new file at once.
      A daemon-reload with a changed socket file doesn't restart the socket (tested in 0.15.1).
@@ -229,6 +231,48 @@ because only NPU dictations are counted.
   The single question replaces the old per-item questions (engine, point at the NPU, meetings, the
   dictation guard): it's all or nothing now. Tests run a full `enable` with stand-ins
   (`systemd-run`, `pacman`, `flm`, `curl`) where `amd-npu check` passes.
+- **Restart verification (0.15.4, HANCORE's Medium on 4d00653):** "ignores the Voxtype restart failure
+  and activates the destructive guard without confirming the daemon loaded the disabled-meeting
+  setting." `voxtype_restart_flush` now takes the wall clock just before `systemctl restart`, then
+  `voxtype_verify_restart` polls 50 x 0.2 s (150 when Voxtype isn't pointed here: with
+  `on_demand_loading` off it loads its local CPU model before writing its first state) until: `is-active` is exactly `active`; MainPID > 1, equal
+  to the pid file when there is one, alive (not Z/X), Name voxtype, our UID; its start time (stat
+  field 22 + boot time from CLOCK_BOOTTIME, 20 ms slack for the 10 ms tick) is after that clock; the
+  state file (top-level `state_file`, auto = `$XDG_RUNTIME_DIR/voxtype/state`) is non-empty with an
+  mtime after the process start. Both 1.3.2 and 1.4.1 write `idle` just before their main loop
+  ("Write initial state" in src/daemon.rs), after reading the config, so this is "config loaded";
+  1.4.1 also deletes the file at start, 1.3.2 leaves the old one (hence mtime, not existence). Live on
+  1.4.1 (Type=simple) the state file came ~1.6 s after the process start. `failed`/`inactive` past 1 s
+  ends the wait early (start limit). With `state_file` disabled the state check is skipped with a note.
+  Then, when Voxtype points here, `voxtype -q -c <config> config get meeting.enabled` must not print
+  anything but `false` (no output: the file's value). Failure sets `VOX_RESTART_FAILED`, prints a red
+  line (why, `systemctl --user status voxtype`, journalctl, reset-failed, rerun the command) and a
+  short stderr line for the card. `cmd_enable` then stops before `meeting_guard_on`: no guard file
+  copied, no unit installed, enabled or started; the meetings-off edit stays (safe; the original is
+  saved for `disable`); exit 4; `install_stale` stays true. The flag `VOX_RESTART` is cleared before
+  the restart, so the EXIT trap never restarts again (tests count one restart).
+  **Gate fixes (Fable, PASS WITH CHANGES):**
+  - **M1: decided by the live daemon, not the unit.** With no `voxtype.service`, or the unit down
+    while `voxtype_pidfile_pid` (the pid file's live voxtype of ours) runs outside it (terminal,
+    compositor autostart), the flush doesn't start the unit (Voxtype's instance lock would only fail
+    it) and `voxtype_verify_outside` requires that process to have started after the config's mtime
+    (`voxtype_proc_check`, no state check); older = exit 4, "Restart Voxtype yourself". No daemon at
+    all passes (nothing can record; the next start reads the new file).
+  - **No edit:** `voxtype_verify_unchanged` checks the same way against the config's mtime (the unit's
+    MainPID when active, else the outside daemon), whether or not the file points here (a daemon on
+    an older config may still send here).
+  - **L2:** `enable_plan` lists "Restart Voxtype once" (`PLAN_VOX_RESTART`) when nothing else in
+    Voxtype needs editing but the unit's daemon is older than its config (a hand edit with no
+    restart); after yes that restart takes the verified path. An outside daemon still gets the refusal.
+  - **L1:** `VERIFY_STRICT` is set only by `enable`. For the other commands a new, live, ours MainPID
+    that started after the restart but wrote no state within the wait is a yellow warning and rc 0
+    (a large local model may still be loading; the command's work is done). Inactive, failed, old,
+    gone or not-ours stays an error: `disable`, `remove` (finishes, then 4), `release`, `resume`,
+    `load`, `unload` exit 4; `enable_decline` exits 1 either way. Tests: fakebin/systemctl's `FAKE_VOX_STUB` (a symlink named voxtype to sleep)
+  starts a stand-in daemon on `restart voxtype.service`, writes pid and state; `FAKE_VOX_RESTART=failed
+  | activating | nostate | stale | keep` are the failure modes, `FAKE_NO_VOX_UNIT=1` removes the unit
+  (outside daemons are our own stubs with their pid in the pid file); clibin/voxtype's
+  `FAKE_VOX_MEETING_ENABLED` answers `config get meeting.enabled`.
 - **Meetings aren't supported (0.15.2, 2026-12-27; HANCORE's Medium on 335e6fb, #19624).** HANCORE:
   "Keep the meeting service change blocked until each recording request verifies its recipient or the
   recording path fails closed." Voxtype sends every meeting chunk over plain HTTP with no hook per
@@ -274,11 +318,11 @@ because only NPU dictations are counted.
     `enable`'s restarts) hit `voxtype.service`'s start limit (5 in 10 s): `start-limit-hit`, dictation
     down. Fixes: helpers call `voxtype_restart` (deferred) and every command calls
     `voxtype_restart_flush` once (also on exit), which runs `reset-failed`, restarts, and prints a red
-    line with the fix if Voxtype isn't active after; `disable` now stops the server and the socket
+    line with the fix if Voxtype isn't active after (0.15.4: verified, see "Restart verification"); `disable` now stops the server and the socket
     first (the hook sees the old daemon: idle = left alone, mid-dictation = stopped), then edits and
     restarts once, and stops the meeting guard's units only after that restart (gate D1: a meeting
     started by hand just before it stays watched); the flush's "is it up" check isn't a health check
-    (gate D2: `activating` passes; status reports a Voxtype that is down); in the guard, a missing state file in Voxtype's own runtime dir means idle
+    (gate D2 then: `activating` passed; 0.15.4 verifies, see "Restart verification"); in the guard, a missing state file in Voxtype's own runtime dir means idle
     (every recording writes `recording` before capturing; a custom `state_file` path still counts as
     unknown). Mid-dictation pointing here is still killed (tests).
   - **The guard is the backstop** for meetings turned back on by hand (a watcher: if it isn't
