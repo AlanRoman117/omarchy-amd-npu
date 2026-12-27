@@ -418,8 +418,9 @@ def evaluate_socket_stop():
     if not meeting and dictation == "idle":
         return d
     d["pids"], start_ns = find_daemon()
-    if not d["pids"]:
-        return d  # no daemon: nothing is recording
+    if not d["pids"] and not meeting:
+        return d  # no daemon and no meeting: nothing is recording
+    # No daemon but a meeting state: act() still removes the spool (a restart would resume it).
     d["points"] = points_here(d["pids"], start_ns)
     d["kill"] = d["points"] != "no"
     if d["kill"] and not meeting:
@@ -484,15 +485,31 @@ def kill_exact(pid):
 KILLED_AT = None  # time.monotonic() when the kill was sent (halt_service's deadline)
 
 
+SPOOL_LOG = []  # what happened to the meeting spool during this run, for the log line
+
+
 def stop_daemon(pids):
-    """SIGKILL the daemon first (no fork, fastest), then the whole voxtype.service cgroup (the OSD
-    children too). Returns ("stopped" | "failed" | "none", restarts): restarts is True when the
-    daemon ran as voxtype.service, whose Restart=on-failure brings it back after 5 s."""
+    """Stops the daemon, in this order (gate N1: Voxtype 1.4 restarts after 1 s and would read its
+    meeting spool first, so the spool goes as soon as the daemon is dead, before anything slow):
+      1. SIGKILL the daemon through its pidfd (no fork, fastest);
+      2. wait until it is gone (up to 0.5 s);
+      3. remove the meeting spool, if it's gone;
+      4. `systemctl --user kill` the whole voxtype.service cgroup (the OSD children too; 3 s limit);
+      5. remove the spool again (a process of the cgroup may have written it meanwhile).
+    Returns ("stopped" | "failed" | "none", restarts): restarts is True when the daemon ran as
+    voxtype.service, whose Restart=on-failure brings it back after RestartSec."""
     global KILLED_AT
+    SPOOL_LOG.clear()
     restarts = any(in_voxtype_service(p) for p in pids)
     KILLED_AT = time.monotonic()
     for pid in pids:
         kill_exact(pid)
+    deadline = time.monotonic() + 0.5
+    while any(alive(p) for p in pids) and time.monotonic() < deadline:
+        time.sleep(0.005)
+    dead = not any(alive(p) for p in pids)
+    if dead:
+        SPOOL_LOG.append(discard_spool())
     import subprocess  # after the kill: nothing may delay or prevent it
     unit_killed = False
     try:
@@ -507,6 +524,7 @@ def stop_daemon(pids):
     restarts = restarts or unit_killed
     if any(alive(p) for p in pids):
         return "failed", restarts
+    SPOOL_LOG.append(discard_spool())
     # rc 0 means voxtype.service was active, so its daemon got the signal too.
     return ("stopped" if pids or unit_killed else "none"), restarts
 
@@ -656,11 +674,13 @@ def act(d):
            else f"nothing holds port {PORT} for this account (amd-npu-proxy.socket isn't running)")
     log(f"meeting_state {d['kind']} {d['word']!r}, [whisper] sends here: {d['points']}, {why}; "
         f"daemon pids {d['pids'] or 'none found'}: {result}")
+    if SPOOL_LOG:
+        log(f"meeting spool (audio a restarted Voxtype 1.4 would send first): {', '.join(SPOOL_LOG)}")
     if result == "none":
+        # The spool was removed too: a daemon that died by itself mid-meeting would otherwise be
+        # carried on by its next start, spool first, while the port isn't ours.
         log("no Voxtype daemon is running, so nothing is recording (meeting_state was left by a stopped daemon)")
         return
-    if result == "stopped":
-        log(f"meeting spool (audio a restarted Voxtype 1.4 would send first): {discard_spool()}")
     now = int(time.time())
     repeat = (result == "stopped" and restarts and prev.get("result") in ("stopped", "halted", "late")
               and 0 <= now - int(prev["epoch"]) <= REPEAT_WINDOW)

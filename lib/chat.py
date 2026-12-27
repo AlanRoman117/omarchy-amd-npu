@@ -1064,26 +1064,30 @@ def match_peer_uid(lines, local, remote):
     return int(uids[0]) if len(uids) == 1 and uids[0].isdigit() else None
 
 
-def connection_owned(sock, attempts=50):
-    """True if the server end of this connected socket belongs to this account. IPv4 only (the
-    server is 127.0.0.1); anything else, or no answer within ~50 ms, is False."""
+def connection_owned(sock, wait=0.05):
+    """True if the server end of this connected socket belongs to this account. Retries until that
+    end shows our UID or `wait` seconds pass (older kernels show UID 0 for a connection not accepted
+    yet, so a first foreign answer isn't final), then fails closed. IPv4 only (the server is
+    127.0.0.1); anything else is False."""
     try:
         if sock.family != socket.AF_INET:
             return False
         ours, theirs = sock.getsockname()[:2], sock.getpeername()[:2]
     except OSError:
         return False
-    for _ in range(attempts):
+    deadline = time.monotonic() + wait
+    while True:
         try:
             with open(PROC_NET_TCP) as f:
                 next(f)
                 uid = match_peer_uid(f, theirs, ours)  # the server's socket: local = them, remote = us
         except (OSError, ValueError, StopIteration, UnicodeDecodeError):
             uid = None
-        if uid is not None:
-            return uid == os.getuid()
+        if uid == os.getuid():
+            return True
+        if time.monotonic() >= deadline:
+            return False
         time.sleep(0.001)
-    return False
 
 
 class Stream:

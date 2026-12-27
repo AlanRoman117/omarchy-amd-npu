@@ -74,7 +74,9 @@ class Env:
         self.env_patch = {"XDG_RUNTIME_DIR": self.runtime, "XDG_CONFIG_HOME": self.cfg_home,
                           "PATH": FAKEBIN + ":" + os.environ.get("PATH", "/usr/bin"), "FAKE_LOG": self.log,
                           "FAKE_SYSTEMCTL_RC": None, "FAKE_SHOW": None, "VOXTYPE_REMOTE_ENDPOINT": None,
-                          "RUNTIME_DIRECTORY": None, "FAKE_MAINPID": None, "FAKE_STOP_RC": None}
+                          "RUNTIME_DIRECTORY": None, "FAKE_MAINPID": None, "FAKE_STOP_RC": None,
+                          "FAKE_CHECK_PATH": None, "FAKE_KILL_SLEEP": None, "FAKE_KILL_RECREATE": None,
+                          "FAKE_RESTART_USEC": None, "FAKE_SHOW_RC": None}
         self.old_env = {k: os.environ.get(k) for k in self.env_patch}
         for k, v in self.env_patch.items():
             if v is None:
@@ -852,6 +854,55 @@ class Voxtype14(Env, unittest.TestCase):
         self.assertEqual(self.halt_twice(), "halted")
 
 
+class SpoolOrder(Env, unittest.TestCase):
+    """Gate N1: the spool goes as soon as the daemon is dead, before the (possibly slow) cgroup kill,
+    and again after it."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_config(OURS)
+        self.spool = os.path.join(self.vdir, "meeting-spool")
+        os.makedirs(self.spool)
+        open(os.path.join(self.spool, "mic.f32"), "wb").close()
+        os.environ["FAKE_CHECK_PATH"] = self.spool
+
+    def test_spool_gone_before_a_slow_systemctl_kill(self):
+        os.environ["FAKE_KILL_SLEEP"] = "1.5"  # longer than Voxtype 1.4's RestartSec=1
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        t0 = time.monotonic()
+        self.run_main()
+        stub.wait(timeout=3)
+        self.assertGreater(time.monotonic() - t0, 1.4)  # the fake really was slow
+        self.assertIn("systemctl kill sees spool: gone", self.calls())
+        self.assertFalse(os.path.exists(self.spool))
+
+    def test_spool_written_during_the_cgroup_kill_is_removed_again(self):
+        os.environ["FAKE_KILL_RECREATE"] = "1"  # another cgroup process writes it meanwhile
+        stub = self.start_stub()
+        self.write_state(b"recording\nabc")
+        self.run_main()
+        stub.wait(timeout=3)
+        self.assertIn("systemctl kill sees spool: gone", self.calls())
+        self.assertFalse(os.path.exists(self.spool))
+        self.assertIn("removed, removed", self.err.getvalue())
+
+    def test_no_daemon_found_still_removes_the_spool(self):
+        os.environ["FAKE_SYSTEMCTL_RC"] = "1"
+        self.write_state(b"recording\nabc")  # port "none" (setUp): not ours
+        self.run_main()
+        self.assertFalse(os.path.exists(self.spool))
+        self.assertNotIn("notify-send", self.calls())
+
+    def test_a_failed_kill_never_touches_the_spool(self):
+        stub = self.start_stub(allow=False)
+        self.guard.find_daemon = lambda: ([stub.pid], None)
+        self.write_state(b"recording\nabc")
+        self.run_main()
+        self.assertTrue(os.path.isdir(self.spool))
+        self.assertIn("systemctl kill sees spool: present", self.calls())
+
+
 class SocketStop(Env, unittest.TestCase):
     """HANCORE (0.15.1): amd-npu-proxy.socket's ExecStopPre=/ExecStopPost= stop Voxtype mid-meeting
     or mid-dictation, before the port can change hands. The port is still ours then: no port test."""
@@ -943,9 +994,17 @@ class SocketStop(Env, unittest.TestCase):
         time.sleep(0.1)
         self.assertIsNone(stub.poll())
 
-    def test_no_daemon_does_nothing(self):
+    def test_no_daemon_only_removes_the_spool(self):
+        os.environ["FAKE_SYSTEMCTL_RC"] = "1"  # voxtype.service isn't running either
+        os.makedirs(os.path.join(self.vdir, "meeting-spool"))
         self.write_dictation("recording")
         self.write_state(b"recording\nabc")
+        self.run_mode()
+        self.assertNotIn("notify-send", self.calls())
+        self.assertFalse(os.path.exists(os.path.join(self.vdir, "meeting-spool")))
+
+    def test_no_daemon_and_no_meeting_does_nothing(self):
+        self.write_dictation("recording")
         self.run_mode()
         self.assertEqual(self.calls(), "")
         self.assertIn("nothing to do", self.err.getvalue())

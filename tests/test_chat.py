@@ -937,11 +937,38 @@ class Recipient(unittest.TestCase):
         for kw in ({"copies": 0}, {"copies": 2}, {"state": "0A"}, {"state": "06"}):
             with self.subTest(**kw):
                 self.fake_table(s, os.getuid(), **kw)
-                self.assertFalse(chat.connection_owned(s, attempts=2))
+                self.assertFalse(chat.connection_owned(s, wait=0.002))
+
+    def test_uid_0_before_accept_then_ours_passes(self):
+        """Gate N4: older kernels show UID 0 until the server accepts; keep retrying."""
+        s = self.connect()
+        self.fake_table(s, 0)
+        path = chat.PROC_NET_TCP
+
+        def later():
+            time.sleep(0.01)
+            ours, theirs = s.getsockname(), s.getpeername()
+            line = (f"   0: {chat.proc_net_addr(*theirs)} {chat.proc_net_addr(*ours)} 01 00000000:00000000 "
+                    f"00:00000000 00000000 {os.getuid():5d}        0 123 1 0000000000000000 20 4 0 10 -1\n")
+            tmp = path + ".new"
+            with open(tmp, "w") as f:
+                f.write("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" + line)
+            os.replace(tmp, path)
+        t = threading.Thread(target=later)
+        t.start()
+        self.assertTrue(chat.connection_owned(s))
+        t.join()
+
+    def test_foreign_until_the_deadline_fails_closed(self):
+        s = self.connect()
+        self.fake_table(s, os.getuid() + 1)
+        t0 = time.monotonic()
+        self.assertFalse(chat.connection_owned(s))
+        self.assertGreaterEqual(time.monotonic() - t0, 0.05)
 
     def test_unreadable_table_fails(self):
         chat.PROC_NET_TCP = os.path.join(self.tmp, "missing")
-        self.assertFalse(chat.connection_owned(self.connect(), attempts=2))
+        self.assertFalse(chat.connection_owned(self.connect(), wait=0.002))
 
     def test_not_ipv4_fails(self):
         s6 = socket.socket(socket.AF_INET6)
