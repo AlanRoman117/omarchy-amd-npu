@@ -199,6 +199,26 @@ because only NPU dictations are counted.
   recording path fails closed." Voxtype sends every meeting chunk over plain HTTP with no hook per
   request, so no check of ours can verify the recipient of a meeting's later requests (the socket-stop
   hooks were best-effort and allowed release if the guard failed). So meetings fail closed:
+  - **Voxtype's own switch first (gate A1).** Voxtype's daemon refuses every live meeting start when
+    `[meeting] enabled` is false: the start trigger (`src/daemon.rs:6016`) and crash resume (`:5028`),
+    the only callers of `start_meeting`; the CLI refuses even earlier (`src/app/meeting.rs:58`). False
+    is Voxtype's default, and the daemon reads its config only at start (no reload), so every write
+    is followed by a restart. So `meeting.enabled` and `meeting.offer_enable` (the tray's "turn
+    meetings on?" offer, default true) are managed keys: `voxtype_meetings_off` saves them once to
+    `$VOX_STATE/original-meeting.json` (`voxtype_cfg dump-keys`, null = absent) and writes both
+    false; `voxtype_meetings_restore` (disable/remove) puts each back only if the file still says
+    false (ours), removes a key that was absent, names one the user changed, and the caller restarts
+    Voxtype. **Never `mode = remote` at our endpoint with meetings on:** enable's fresh path lists the
+    change and asks once ("Point Voxtype at the NPU, turning its meetings off?"; no = not pointed);
+    an install already on the NPU (or coming back from NPU-only) gets "Turn Voxtype's meetings
+    off?" (no = red line, the guard is the only backstop; from NPU-only it stays on its CPU model);
+    meetings off but offered gets "Stop Voxtype offering…". The automatic ways back
+    (`voxtype_use remote`: unload, resume, Share after NPU-only) turn meetings off and print a line,
+    which is what the user agreed to at enable (refusing and leaving dictation on the CPU model
+    would be a surprise with nothing gained). Status prints an ok line while meetings are off. The
+    enable Voxtype step is its own function (`enable_voxtype`) so the CLI tests run it with stand-ins.
+  - **The guard is the backstop** for meetings turned back on by hand (a watcher: if it isn't
+    running, status is red but nothing stops the meeting).
   - `evaluate()` kills whenever a meeting is starting or active and `[whisper]` points here (yes or
     unknown), **whoever holds the port** (the owner is only logged and stamped, `own` included). An
     unexpected exception kills too.
@@ -223,6 +243,16 @@ because only NPU dictations are counted.
     text and doesn't offer to switch meetings off: nothing leaks if they stay on, Voxtype's Settings
     panel turns them off in one click, and a switch would add another saved-and-restored setting to
     `disable`.
+  - **R1:** a start trigger is left alone when the config says `[meeting] enabled` is false (or
+    unset) as a plain bool, the file hasn't changed since the daemon started, and the daemon reads it
+    (no `-c`, same `XDG_CONFIG_HOME`): the daemon refuses the start itself. Any doubt kills
+    (`daemon_refuses_meetings`). A `recording` state is never spared. `meeting import` forces
+    `enabled = true` in its own copy of the config (`src/meeting/import.rs:823`): file commands are
+    outside both mechanisms.
+  - Notice wording: "stopped before its first chunk was due" (not "before any audio was sent": on
+    1.3.2 with a slow start, or a resumed meeting, that could be untrue); the fix offered is "turn
+    meetings off in Voxtype (or run 'amd-npu enable'), or switch Voxtype to its CPU model first
+    (amd-npu release)" (there is no setting to point meetings elsewhere; the guard is engine-blind).
   - **Socket-stop hooks** stay as best-effort extra defence for dictation (and the meeting branch for
     the short instant a meeting is being stopped anyway, or a stale state); nothing relies on them.
   - The rest of the meeting-guard notes below describe 0.15.0-0.15.1, when the port's owner decided; the

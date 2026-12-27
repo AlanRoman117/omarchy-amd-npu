@@ -82,9 +82,12 @@ Then click the dimmed chip in the bar. The card walks you through setup:
 >   cancels the recording before any audio is sent and tells you why. A `pre_recording_command` you
 >   already have keeps running after it.
 >
-> It also installs the **meeting guard**, which changes nothing in Voxtype's config: Voxtype meetings
-> aren't supported with this plugin, so a user unit stops Voxtype if a meeting starts that would send
-> here (see [Meetings aren't supported](#meetings-arent-supported)).
+> - `[meeting]`: `enabled = false` and `offer_enable = false`. Voxtype meetings aren't supported with
+>   this plugin (see [Meetings aren't supported](#meetings-arent-supported)); Voxtype then refuses
+>   every meeting start itself.
+>
+> It also installs the **meeting guard**, a backstop that changes nothing in Voxtype's config: it
+> stops Voxtype if a meeting is turned back on by hand and started.
 >
 > `amd-npu disable` or `remove` puts all of it back and removes both guards. See [What it changes on your system](#what-it-changes-on-your-system).
 
@@ -292,6 +295,8 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
   If your config selects another speech engine (`engine = "parakeet"`, say), Voxtype ignores
   `[whisper]` entirely, so `enable` shows `engine = "whisper"` as part of the change, and `disable`
   puts your engine back if it's still Whisper.
+  `[meeting]` gets `enabled = false` and `offer_enable = false` (meetings aren't supported with the
+  plugin); `disable` puts your values back if they're still `false`, and says so if you changed them.
 - **F9 mode,** only when you pick **Tap to toggle**: one file,
   `~/.local/state/omarchy/toggles/hypr/amd-npu-f9-toggle.lua`, which unbinds Omarchy's two F9
   push-to-talk bindings and binds F9 to `voxtype record toggle`. Omarchy loads that folder after your
@@ -430,28 +435,33 @@ Recording and transcribing states are also shown by Omarchy's built-in dictation
 
 ## Meetings aren't supported
 
-Voxtype's meeting mode (`[meeting] enabled = true`, `voxtype meeting start`, auto-record) doesn't work
-with this plugin, on purpose. Voxtype sends meeting audio over plain HTTP and can't check who receives
-it. Dictation is checked as each recording starts and the chat checks every request, but a meeting
-sends a request every 30 seconds with no hook in between, so its audio could reach a listener that
-took the port after the meeting started. Until there's a transport that can verify the recipient of
-every request, meetings fail closed:
+Voxtype's meeting mode doesn't work with this plugin, on purpose. Voxtype sends meeting audio over
+plain HTTP and can't check who receives it. Dictation is checked as each recording starts and the
+chat checks every request, but a meeting sends a request every 30 seconds with no hook in between,
+so its audio could reach a listener that took the port after the meeting started.
 
-- the meeting guard stops Voxtype as soon as a meeting starts that would send to the NPU, whoever
-  holds the port, before its first audio is sent (the first chunk goes out after 30 s, 5 s at the
-  least; the guard acts within about 50-100 ms). You get a notification;
-- a second meeting start within 2 minutes (auto-record during a call) leaves Voxtype stopped, dictation
-  too, until you run `systemctl --user start voxtype` (systemd shows it as `failed` meanwhile);
-- `amd-npu status`, `doctor` and the card show a red line while meetings are on.
+- **The plugin turns Voxtype's meeting mode off, and won't point Voxtype at the NPU while it's on.**
+  `amd-npu enable` asks first and shows the change: `[meeting] enabled = false` and
+  `offer_enable = false`, so Voxtype stops offering to turn meetings on. If you say no, Voxtype
+  isn't pointed at the NPU. When amd-npu moves Voxtype back to the NPU by itself (after an NPU-only
+  model, or `resume`), it turns meetings off again and says so. Voxtype's own daemon then refuses
+  every live meeting start. `amd-npu disable` puts your settings back, unless you changed them
+  since.
+- **Backstop: if you turn meetings back on by hand,** `amd-npu status`, `doctor` and the card show a
+  red line, and the meeting guard stops Voxtype as soon as a meeting starts that would send to the
+  NPU, whoever holds the port. It acts within about 50-100 ms, before the first chunk is due (30 s,
+  5 s at the least). A second start within 2 minutes leaves Voxtype stopped, dictation too, until you
+  run `systemctl --user start voxtype`. The guard is a watcher: if it isn't running, status is red
+  but nothing stops the meeting.
 
-Turn meetings off in Voxtype's Settings panel, or set `[meeting] enabled = false` in its config. If
-Voxtype then says a meeting didn't finish, don't press Finish (it would send the audio it kept); delete
+If Voxtype says a meeting didn't finish, don't press Finish (it would send the audio it kept); delete
 it with `voxtype meeting recover --discard <id>`. File commands (`voxtype meeting import`,
-`retranscribe`, `recover --finish`, `voxtype transcribe <file>`) don't go through the guard at all:
-don't point them at the NPU.
+`retranscribe`, `recover --finish`, `voxtype transcribe <file>`) go through neither Voxtype's switch
+nor the guard: don't point them at the NPU.
 
-A later version plans a transport that fails closed for every request: a privileged loopback port held
-by the system, handed to your account over a private socket. Meetings can come back then.
+A later version plans a transport that verifies every request: a privileged loopback port held by
+the system, handed to your account over a private socket. It would cover dictation too, and
+meetings could come back then.
 
 ## Running ROCm apps next to the NPU server
 
