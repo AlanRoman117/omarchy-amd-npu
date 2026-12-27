@@ -1080,7 +1080,7 @@ Panel {
           Text {
             visible: !root.setupMode && root.meetingsOn
             textFormat: Text.PlainText
-            text: "Voxtype meetings aren't supported with the NPU plugin: any meeting is stopped at its start. Turn them off in Voxtype's Settings panel."
+            text: "Voxtype meetings aren't supported with the NPU plugin: any meeting is stopped at its start. Turn them off in Voxtype's Settings panel (or run amd-npu enable)."
               + (root.info.meetingGuard === "off" ? " The meeting guard isn't running either: run amd-npu enable."
               : root.info.meetingGuard === "blind" ? " With Voxtype's state_file disabled the guard may miss one (amd-npu doctor)." : "")
             color: Commons.Color.urgent
