@@ -249,16 +249,29 @@ because only NPU dictations are counted.
   line (why, `systemctl --user status voxtype`, journalctl, reset-failed, rerun the command) and a
   short stderr line for the card. `cmd_enable` then stops before `meeting_guard_on`: no guard file
   copied, no unit installed, enabled or started; the meetings-off edit stays (safe; the original is
-  saved for `disable`); exit 4; `install_stale` stays true. With no Voxtype edit (no restart),
-  `voxtype_verify_unchanged` runs the same checks against the config file's mtime when Voxtype is
-  active/activating and pointed here: a daemon older than its config fails closed (exit 4, nothing
-  restarted, since the plan listed no restart; the red line says to restart Voxtype when no meeting
-  runs). The flag `VOX_RESTART` is cleared before
-  the restart, so the EXIT trap never restarts again (tests count one restart). `disable`, `remove`
-  (finishes, then 4), `release`, `resume`, `load`, `unload` exit 4 the same way; `enable_decline`
-  exits 1 either way. Tests: fakebin/systemctl's `FAKE_VOX_STUB` (a symlink named voxtype to sleep)
+  saved for `disable`); exit 4; `install_stale` stays true. The flag `VOX_RESTART` is cleared before
+  the restart, so the EXIT trap never restarts again (tests count one restart).
+  **Gate fixes (Fable, PASS WITH CHANGES):**
+  - **M1: decided by the live daemon, not the unit.** With no `voxtype.service`, or the unit down
+    while `voxtype_pidfile_pid` (the pid file's live voxtype of ours) runs outside it (terminal,
+    compositor autostart), the flush doesn't start the unit (Voxtype's instance lock would only fail
+    it) and `voxtype_verify_outside` requires that process to have started after the config's mtime
+    (`voxtype_proc_check`, no state check); older = exit 4, "Restart Voxtype yourself". No daemon at
+    all passes (nothing can record; the next start reads the new file).
+  - **No edit:** `voxtype_verify_unchanged` checks the same way against the config's mtime (the unit's
+    MainPID when active, else the outside daemon), whether or not the file points here (a daemon on
+    an older config may still send here).
+  - **L2:** `enable_plan` lists "Restart Voxtype once" (`PLAN_VOX_RESTART`) when nothing else in
+    Voxtype needs editing but the unit's daemon is older than its config (a hand edit with no
+    restart); after yes that restart takes the verified path. An outside daemon still gets the refusal.
+  - **L1:** `VERIFY_STRICT` is set only by `enable`. For the other commands a new, live, ours MainPID
+    that started after the restart but wrote no state within the wait is a yellow warning and rc 0
+    (a large local model may still be loading; the command's work is done). Inactive, failed, old,
+    gone or not-ours stays an error: `disable`, `remove` (finishes, then 4), `release`, `resume`,
+    `load`, `unload` exit 4; `enable_decline` exits 1 either way. Tests: fakebin/systemctl's `FAKE_VOX_STUB` (a symlink named voxtype to sleep)
   starts a stand-in daemon on `restart voxtype.service`, writes pid and state; `FAKE_VOX_RESTART=failed
-  | activating | nostate | stale | keep` are the failure modes; clibin/voxtype's
+  | activating | nostate | stale | keep` are the failure modes, `FAKE_NO_VOX_UNIT=1` removes the unit
+  (outside daemons are our own stubs with their pid in the pid file); clibin/voxtype's
   `FAKE_VOX_MEETING_ENABLED` answers `config get meeting.enabled`.
 - **Meetings aren't supported (0.15.2, 2026-12-27; HANCORE's Medium on 335e6fb, #19624).** HANCORE:
   "Keep the meeting service change blocked until each recording request verifies its recipient or the

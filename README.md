@@ -120,12 +120,14 @@ After changing Voxtype's settings, `enable` restarts Voxtype once and waits (up 
 the restarted Voxtype is up and has loaded them: its service is active, its process is new, it has
 written its state file, and it reads its meetings as off. Only then does it start the meeting guard.
 If nothing in Voxtype's settings needed changing, it checks instead that the running Voxtype started
-after its config file last changed.
-If that can't be confirmed it stops there with a red line saying why (exit code 4): the meetings-off
+after its config file last changed; if you edited the file since, it lists one Voxtype restart in its
+summary. A Voxtype you run yourself (outside `voxtype.service`) is checked by its start time too; if
+it's older than the change, `enable` asks you to restart it. If that can't be confirmed it stops there with a red line saying why (exit code 4): the meetings-off
 setting stays (your values are kept for `amd-npu disable`), the guard isn't installed or started, and
 the card keeps **Apply plugin update**. Check `systemctl --user status voxtype`, then run
 `amd-npu enable` again. `disable`, `remove`, `unload`, `resume`, `release` and `load` check the same
-way after their Voxtype restart and exit 4 if it fails (`remove` finishes first).
+way after their Voxtype restart and exit 4 if it fails (`remove` finishes first); a Voxtype that is
+up but still loading its model after 30 s is only a warning there.
 
 ## Local models
 

@@ -147,44 +147,102 @@ wait_for_server() {
 # at its end (also run on exit, so a command that dies after an edit still restarts Voxtype). Several
 # restarts in a row tripped voxtype.service's start limit (5 in 10 s; seen live 2026-12-27), so the
 # flush clears that first and then checks the daemon came up.
-VOX_RESTART=0 VOX_RESTART_FAILED=0 VERIFY_WHY="" VERIFY_SINCE="the restart" IN_REMOVE=0
+VOX_RESTART=0 VOX_RESTART_FAILED=0 VERIFY_WHY="" VERIFY_SINCE="the restart" VERIFY_STRICT=0 IN_REMOVE=0
+VERIFY_HINT="" PLAN_VOX_RESTART=0
 voxtype_restart() { VOX_RESTART=1; }
 # Restarts Voxtype once and then verifies it (0.15.4, HANCORE on 4d00653: the guard must not start
 # unless the daemon is known to run the new config). Returns 1 (and sets VOX_RESTART_FAILED, prints a
-# red line) when it can't be verified within ~10 s. Clears its flag first, so the EXIT trap never
-# restarts a second time.
+# red line) when it can't be verified. Clears its flag first, so the EXIT trap never restarts a
+# second time. Decided by the live daemon, not the unit (gate M1): a Voxtype running outside
+# voxtype.service (no unit, or the unit inactive while one runs from a terminal or the compositor)
+# can't be restarted from here, so it must have started after the edit; no daemon at all passes
+# (nothing can record, and the next start reads the new config).
 voxtype_restart_flush() {
   (( VOX_RESTART )) || return 0
   VOX_RESTART=0
-  systemctl --user cat voxtype.service >/dev/null 2>&1 || return 0  # no Voxtype service here
-  systemctl --user reset-failed voxtype.service >/dev/null 2>&1 || true
-  local t0; t0=$(date +%s%N)
-  systemctl --user restart voxtype.service 2>/dev/null || true
-  VERIFY_SINCE="the restart"
-  voxtype_verify_restart "$t0" && return 0
+  local st=""
+  if systemctl --user cat voxtype.service >/dev/null 2>&1; then
+    st=$(systemctl --user is-active voxtype.service 2>/dev/null || true)
+    if [[ $st == active || $st == activating || $st == reloading ]] || [[ -z $(voxtype_pidfile_pid) ]]; then
+      systemctl --user reset-failed voxtype.service >/dev/null 2>&1 || true
+      local t0; t0=$(date +%s%N)
+      systemctl --user restart voxtype.service 2>/dev/null || true
+      VERIFY_SINCE="the restart"
+      VERIFY_HINT="Check 'systemctl --user status voxtype' and 'journalctl --user -u voxtype -n 30'; if it failed, 'systemctl --user reset-failed voxtype.service && systemctl --user start voxtype'"
+      voxtype_verify_restart "$t0" && return 0
+      voxtype_verify_failed "Voxtype's restart couldn't be verified"
+      return 1
+    fi
+  fi
+  # No unit, or the unit is down while a daemon runs outside it (starting the unit would only fail
+  # on Voxtype's instance lock).
+  voxtype_verify_outside && return 0
+  voxtype_verify_failed "Voxtype couldn't be verified to run its new settings"
+  return 1
+}
+voxtype_verify_failed() {
   VOX_RESTART_FAILED=1
-  bad "Voxtype's restart couldn't be verified: $VERIFY_WHY. Check 'systemctl --user status voxtype' and 'journalctl --user -u voxtype -n 30'; if it failed, 'systemctl --user reset-failed voxtype.service && systemctl --user start voxtype', then run 'amd-npu ${AMD_NPU_CMD:-enable}' again."
+  bad "$1: $VERIFY_WHY. $VERIFY_HINT, then run 'amd-npu ${AMD_NPU_CMD:-enable}' again."
   # The card shows a failed action's last stderr line.
-  [[ -t 1 && -t 2 ]] || printf "Voxtype's restart couldn't be verified (%s): see systemctl --user status voxtype\n" "$VERIFY_WHY" >&2
+  [[ -t 1 && -t 2 ]] || printf "%s (%s)\n" "$1" "$VERIFY_WHY" >&2
+  return 0
+}
+# The config file's mtime in ns (now when it can't be read: a start after now is asked, which fails
+# closed).
+voxtype_config_mtime() {
+  local m=""; [[ -f $VOXTYPE_CONFIG ]] && m=$(stat -L -c %.9Y "$VOXTYPE_CONFIG" 2>/dev/null | tr -d .)
+  [[ $m =~ ^[0-9]+$ ]] || m=$(date +%s%N)
+  echo "$m"
+}
+# The pid in Voxtype's pid file, when it is a live voxtype of this account; else nothing.
+voxtype_pidfile_pid() {
+  local pid="" f=${XDG_RUNTIME_DIR:-}/voxtype/pid
+  [[ -n ${XDG_RUNTIME_DIR:-} && -f $f && -O $f ]] && { read -r pid <"$f" 2>/dev/null || true; }
+  [[ $pid =~ ^[0-9]{1,9}$ ]] && (( 10#$pid > 1 )) && [[ -O /proc/$pid && $(cat "/proc/$pid/comm" 2>/dev/null) == voxtype ]] && echo "$pid"
+  return 0
+}
+# A Voxtype outside voxtype.service (its pid file's process) must have started after the config's
+# last change; none running passes. Sets VERIFY_WHY and VERIFY_HINT on failure.
+voxtype_verify_outside() {
+  local pid res; pid=$(voxtype_pidfile_pid)
+  [[ -n $pid ]] || return 0
+  res=$(voxtype_proc_check "$pid" "$(voxtype_config_mtime)" "")
+  case $res in
+    ok | gone) return 0 ;;
+    old) VERIFY_WHY="Voxtype (pid $pid) runs outside voxtype.service and started before its config file's last change, so it may run older settings" ;;
+    *) VERIFY_WHY="Voxtype (pid $pid, outside voxtype.service) couldn't be checked" ;;
+  esac
+  VERIFY_HINT="Restart Voxtype yourself, the way you started it, when no meeting runs"
   return 1
 }
 # enable with no Voxtype edit (so no restart): the meeting guard still starts only if the running
 # Voxtype is known to have loaded the config as it is now, i.e. started after the file's last change
-# (0.15.4). A Voxtype that isn't running or pointed here needs nothing (the guard has nothing to
-# stop). Not verified: red line, return 1; nothing is restarted (enable's plan didn't list one).
+# (0.15.4). Checked whether or not the file points here (gate M1: a daemon on an older config may
+# still send here). No Voxtype running passes. Not verified: red line, return 1; nothing is
+# restarted (enable's plan lists a restart when it can do one, see voxtype_unit_older_than_config).
 voxtype_verify_unchanged() {
-  [[ -f $VOXTYPE_CONFIG ]] && voxtype_points_here || return 0
-  systemctl --user cat voxtype.service >/dev/null 2>&1 || return 0
-  local st m; st=$(systemctl --user is-active voxtype.service 2>/dev/null || true)
-  [[ $st == active || $st == activating ]] || return 0
-  m=$(stat -c %.9Y "$VOXTYPE_CONFIG" 2>/dev/null | tr -d .) || m=""
-  [[ $m =~ ^[0-9]+$ ]] || m=$(date +%s%N)  # can't tell: ask for a start after now (fails closed)
-  VERIFY_SINCE="its config file's last change"
-  voxtype_verify_restart "$m" && return 0
-  VOX_RESTART_FAILED=1
-  bad "Voxtype couldn't be verified to run its current settings: $VERIFY_WHY. Restart it ('systemctl --user restart voxtype') when no meeting runs, then run 'amd-npu enable' again."
-  [[ -t 1 && -t 2 ]] || printf "Voxtype couldn't be verified to run its current settings (%s): restart it, then run amd-npu enable again\n" "$VERIFY_WHY" >&2
+  [[ -f $VOXTYPE_CONFIG ]] || return 0
+  local st=""
+  systemctl --user cat voxtype.service >/dev/null 2>&1 && st=$(systemctl --user is-active voxtype.service 2>/dev/null || true)
+  if [[ $st == active || $st == activating || $st == reloading ]]; then
+    VERIFY_SINCE="its config file's last change"
+    VERIFY_HINT="Restart it ('systemctl --user restart voxtype') when no meeting runs"
+    voxtype_verify_restart "$(voxtype_config_mtime)" && return 0
+  else
+    voxtype_verify_outside && return 0
+  fi
+  voxtype_verify_failed "Voxtype couldn't be verified to run its current settings"
   return 1
+}
+# voxtype.service runs a Voxtype that started before its config's last change (a hand edit with no
+# restart): enable_plan then lists one restart (gate L2).
+voxtype_unit_older_than_config() {
+  [[ -f $VOXTYPE_CONFIG ]] || return 1
+  systemctl --user cat voxtype.service >/dev/null 2>&1 || return 1
+  [[ $(systemctl --user is-active voxtype.service 2>/dev/null || true) == active ]] || return 1
+  local pid; pid=$(systemctl --user show voxtype.service -p MainPID --value 2>/dev/null || true)
+  [[ $pid =~ ^[0-9]{1,9}$ ]] && (( 10#$pid > 1 )) || return 1
+  [[ $(voxtype_proc_check "$pid" "$(voxtype_config_mtime)" "") == old ]]
 }
 # Voxtype's state file (top-level state_file: "auto" = $XDG_RUNTIME_DIR/voxtype/state), or empty
 # when it's disabled.
@@ -197,32 +255,12 @@ voxtype_state_path() {
   esac
   return 0
 }
-# Waits up to ~10 s (0.2 s steps; ~30 s when Voxtype isn't pointed here, since it loads a local CPU
-# model before it writes its first state) until voxtype.service is active, its MainPID is a live voxtype of
-# this account that started after $1 (wall-clock ns just before the restart), the pid file names it,
-# and it has written its state file since it started: Voxtype 1.3.2 and 1.4.1 both write "idle" just
-# before their main loop (src/daemon.rs, "Write initial state"), after reading their config (1.4.1
-# also deletes the file at start). Then Voxtype itself must read meeting.enabled as false (when the
-# plugin points it here). With state_file disabled the state check is skipped, with a note. Sets
-# VERIFY_WHY on failure.
-voxtype_verify_restart() {
-  local t0=$1 i st pid pf pfpid res="" sf steps=150
-  VERIFY_WHY="voxtype.service didn't become active"
-  sf=$(voxtype_state_path)
-  pf=${XDG_RUNTIME_DIR:-}/voxtype/pid
-  [[ -f $VOXTYPE_CONFIG ]] && voxtype_points_here && steps=50
-  for i in $(seq 1 "$steps"); do
-    st=$(systemctl --user is-active voxtype.service 2>/dev/null || true)
-    if [[ $st != active ]]; then
-      VERIFY_WHY="voxtype.service is ${st:-unknown}"
-      if [[ $st == failed || $st == inactive ]] && (( i > 5 )); then break; fi  # not coming up by itself
-      sleep 0.2; continue
-    fi
-    pid=$(systemctl --user show voxtype.service -p MainPID --value 2>/dev/null || true)
-    if ! [[ $pid =~ ^[0-9]{1,9}$ ]] || (( 10#$pid <= 1 )); then VERIFY_WHY="voxtype.service has no main process"; sleep 0.2; continue; fi
-    pfpid=""; [[ -f $pf ]] && { read -r pfpid <"$pf" 2>/dev/null || true; }
-    if [[ -n $pfpid && $pfpid != "$pid" ]]; then VERIFY_WHY="Voxtype's pid file names $pfpid, not the service's main process $pid"; sleep 0.2; continue; fi
-    res=$("${PYI[@]}" - "$pid" "$t0" "$sf" <<'PY'
+# One look at process $1: "gone" (exited or zombie), "notours" (not a voxtype of this account),
+# "old" (started before $2, wall-clock ns; stat field 22 is in clock ticks since boot, suspend
+# included, so CLOCK_BOOTTIME is its base; 20 ms slack for the 10 ms tick), "nostate" (state file $3
+# missing, empty, or not written since that start), else "ok". With $3 empty, no state check.
+voxtype_proc_check() {
+  "${PYI[@]}" - "$1" "$2" "$3" <<'PY' || echo error
 import os, sys, time
 pid, t0, sf = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 try:
@@ -238,7 +276,7 @@ if kv.get("Name") != ["voxtype"] or kv.get("Uid", [None])[0] != str(os.getuid())
     print("notours"); sys.exit()
 boot = time.time_ns() - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 start = boot + int(f[19]) * 1_000_000_000 // os.sysconf("SC_CLK_TCK")
-if start < t0 - 20_000_000:  # the start time is truncated to the clock tick (10 ms)
+if start < t0 - 20_000_000:
     print("old"); sys.exit()
 if sf:
     try:
@@ -250,7 +288,37 @@ if sf:
         print("nostate"); sys.exit()
 print("ok")
 PY
-) || res=""
+}
+# Waits up to ~10 s (0.2 s steps; ~30 s when Voxtype isn't pointed here, since it loads a local CPU
+# model before it writes its first state) until voxtype.service is active, its MainPID is a live
+# voxtype of this account that started after $1 (wall-clock ns), the pid file names it, and it has
+# written its state file since it started: Voxtype 1.3.2 and 1.4.1 both write "idle" just before
+# their main loop (src/daemon.rs, "Write initial state"), after reading their config (1.4.1 also
+# deletes the file at start). Then Voxtype itself must read meeting.enabled as false (when the
+# plugin points it here). With state_file disabled the state check is skipped, with a note. Unless
+# VERIFY_STRICT (enable), a new live daemon that only hasn't written its state yet is a warning
+# (gate L1: the command's own work is done; a large local model may still be loading). Sets
+# VERIFY_WHY on failure.
+voxtype_verify_restart() {
+  local t0=$1 i st pid pf pfpid res="" last="" sf steps=150
+  VERIFY_WHY="voxtype.service didn't become active"
+  sf=$(voxtype_state_path)
+  pf=${XDG_RUNTIME_DIR:-}/voxtype/pid
+  [[ -f $VOXTYPE_CONFIG ]] && voxtype_points_here && steps=50
+  for i in $(seq 1 "$steps"); do
+    last=""
+    st=$(systemctl --user is-active voxtype.service 2>/dev/null || true)
+    if [[ $st != active ]]; then
+      VERIFY_WHY="voxtype.service is ${st:-unknown}"
+      if [[ $st == failed || $st == inactive ]] && (( i > 5 )); then break; fi  # not coming up by itself
+      sleep 0.2; continue
+    fi
+    pid=$(systemctl --user show voxtype.service -p MainPID --value 2>/dev/null || true)
+    if ! [[ $pid =~ ^[0-9]{1,9}$ ]] || (( 10#$pid <= 1 )); then VERIFY_WHY="voxtype.service has no main process"; sleep 0.2; continue; fi
+    pfpid=""; [[ -f $pf ]] && { read -r pfpid <"$pf" 2>/dev/null || true; }
+    if [[ -n $pfpid && $pfpid != "$pid" ]]; then VERIFY_WHY="Voxtype's pid file names $pfpid, not the service's main process $pid"; sleep 0.2; continue; fi
+    res=$(voxtype_proc_check "$pid" "$t0" "$sf") || res=""
+    last=$res
     case $res in
       ok) VERIFY_WHY=""; break ;;
       gone) VERIFY_WHY="Voxtype's main process $pid exited" ;;
@@ -261,6 +329,10 @@ PY
     esac
     sleep 0.2
   done
+  if [[ -n $VERIFY_WHY && $last == nostate ]] && (( ! VERIFY_STRICT )); then
+    warn "Voxtype restarted (pid $pid, after $VERIFY_SINCE) but hasn't finished starting after $((steps / 5)) s (a large model may still be loading); 'amd-npu status' shows when it's up"
+    VERIFY_WHY=""
+  fi
   [[ -z $VERIFY_WHY ]] || return 1
   [[ -z $sf ]] && note "Voxtype's state_file is disabled, so only its restart could be checked, not that it finished starting"
   # Voxtype's own reading of the config it loaded (the same file): meetings must be off while the
@@ -1274,7 +1346,7 @@ enable_defer_if_meeting() {
 # asking"). Sets PLAN_CHANGES=1 if there's anything to apply. Read-only.
 PLAN_CHANGES=0
 enable_plan() {
-  PLAN_CHANGES=0
+  PLAN_CHANGES=0 PLAN_VOX_RESTART=0
   local fresh=0; [[ -f $UNIT_FILE ]] || fresh=1
   step "What this will do"
   if (( fresh )) || ! cmp -s "$ROOT/systemd/$UNIT" "$UNIT_FILE" || ! cmp -s "$ROOT/systemd/$PROXY_UNIT" "$PROXY_UNIT_FILE" ||
@@ -1316,6 +1388,11 @@ enable_plan() {
       echo "  - Change Voxtype's config ($VOXTYPE_CONFIG), then restart Voxtype once:"
       printf '%s\n' "${vox[@]}"
       echo "    Your current values are saved; 'amd-npu disable' or 'remove' puts them back."
+    elif voxtype_unit_older_than_config; then
+      # A hand edit with no restart (gate L2 of 0.15.4): the guard waits for a Voxtype on this config.
+      PLAN_CHANGES=1 PLAN_VOX_RESTART=1
+      echo "  - Restart Voxtype once: it's running settings older than its config file, which changed"
+      echo "    after it started. The meeting guard starts only once Voxtype runs the file as it is."
     fi
   fi
   (( PLAN_CHANGES )) || { ok "Nothing to change: amd-npu is up to date"; return 0; }
@@ -1494,10 +1571,12 @@ cmd_enable() {
   ok "Running; API on $URL ($(mode)), FastFlowLM behind it on 127.0.0.1:6669"
 
   enable_voxtype
+  (( PLAN_VOX_RESTART )) && voxtype_restart  # listed in the plan (a config newer than the daemon)
 
   # Once, for every Voxtype edit above, and verified (0.15.4): the meeting guard starts only when the
   # daemon is known to run the new config.
   local vox_ok=1
+  VERIFY_STRICT=1  # here "not finished starting" fails too (gate L1 keeps enable strict)
   if (( VOX_RESTART )); then voxtype_restart_flush || vox_ok=0; else voxtype_verify_unchanged || vox_ok=0; fi
   if (( ! vox_ok )); then
     note "The Voxtype settings changed above stay as they are (meetings off is safe; your values are saved for 'amd-npu disable'). The meeting guard wasn't installed or started."
